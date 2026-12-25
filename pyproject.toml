@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "heming"
+version = "0.1.0"
+description = "Collaboration infrastructure for self-organizing fleets of diverse autonomous agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/CodeGandee/heming"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/heming"]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+[tool.pixi.dependencies]
+python = "3.12.*"
+
+[tool.pixi.pypi-dependencies]
+heming = { path = ".", editable = true }
+
+[tool.pixi.tasks]
+version = "python -m heming"

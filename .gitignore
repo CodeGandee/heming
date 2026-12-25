@@ -1,0 +1,23 @@
+# Pixi environments
+.pixi/*
+!.pixi/config.toml
+
+# Local environment overrides
+.env
+
+# Local temporary run outputs
+.tmp/
+
+# Python bytecode, build artifacts, and caches
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
