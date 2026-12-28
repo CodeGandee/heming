@@ -303,12 +303,14 @@ def test_plugin_provider_full_lifecycle_and_disruption_guard(
     # Once drained, retirement succeeds cleanly.
     busy["active"] = False
     assert engine.execute("retire", "agent:ada", paths).outcome == "ok"
+    assert [target for op, target in events if op == "retire"] == ["ada"]
+    assert engine.execute("retire", "agent:ada", paths).outcome == "ok"
     assert engine.execute("retire", "run", paths).outcome == "ok"
     assert ("preflight", "2") in events
     assert ("reconcile", "prepare") in events
     assert ("verify", "activate") in events
     assert ("export", "activate") in events
-    assert ("retire", "run") in events
+    assert [target for op, target in events if op == "retire"] == ["ada", "lin", "run"]
 
 
 def test_forgejo_managed_lifecycle_and_retirement(

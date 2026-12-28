@@ -17,6 +17,10 @@ DEFAULT_ROLE_PRIORITIES: Mapping[str, int] = MappingProxyType(
 )
 
 
+class ResourceBusyError(RuntimeError):
+    """Indicate temporary lack of capacity with no units held by the claim."""
+
+
 @dataclass(frozen=True)
 class ResourceUnit:
     """Snapshot of one managed physical or logical resource unit.
@@ -68,9 +72,10 @@ class ResourceClaimSpec:
     role
         Requested lease priority role.
     count
-        Number of resource units requested.
+        Exact number of distinct resource units to allocate.
     requested_ids
-        Optional explicit ordered tuple of requested unit identifiers.
+        Ordered candidate identifiers. When supplied, select only from this
+        list, which may contain more entries than ``count``.
     eligible_ids
         Optional allow-list of eligible unit identifiers.
     exclude_ids
@@ -129,7 +134,14 @@ class ResourceBackendPlugin(Protocol):
         ...
 
     def claim(self, request: ResourceClaimSpec) -> ResourceAllocation:
-        """Allocate and prepare resource units for one lease."""
+        """Allocate the requested count atomically, holding no units on failure.
+
+        Raises
+        ------
+        ResourceBusyError
+            Too few eligible units are currently available. A waiting claim
+            may retry. Other exceptions terminate the claim.
+        """
         ...
 
     def release(

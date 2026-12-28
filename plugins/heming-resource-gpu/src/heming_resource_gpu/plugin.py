@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from importlib import resources
 from typing import Any, Literal
@@ -18,6 +19,7 @@ from heming.plugins import (
     FacilityTopic,
     MgrRoute,
     ResourceAllocation,
+    ResourceBusyError,
     ResourceClaimSpec,
     ResourceUnit,
     RouteContext,
@@ -38,7 +40,7 @@ from .telemetry import (
     GPUProvider,
     NvidiaSmiProvider,
     TelemetryError,
-    is_telemetry_idle,
+    fleet_idle,
 )
 
 
@@ -182,11 +184,10 @@ class GpuResourceBackendPlugin(BaseResourceBackendPlugin):
         if request.count <= 0:
             raise ValueError("GPU claim count must be positive")
         strict = bool(request.options.get("strict", False))
-        raw_profile = str(
-            request.options.get("idle_profile", "strict" if strict else "normal")
-        )
         idle_profile: Literal["normal", "strict"] = (
-            "strict" if raw_profile == "strict" else "normal"
+            "strict"
+            if strict or request.options.get("idle_profile") == "strict"
+            else "normal"
         )
         with self._lock:
             self._ensure_inventory_locked()
@@ -214,41 +215,43 @@ class GpuResourceBackendPlugin(BaseResourceBackendPlugin):
                 and not self._fences.get(u)
             ]
             if len(candidates) < request.count:
-                raise RuntimeError(
+                raise ResourceBusyError(
                     f"Insufficient idle GPUs: requested {request.count}, "
                     f"available {len(candidates)}"
                 )
 
-            telemetry: dict[str, Any] = {}
+            since = time.monotonic()
             try:
                 telemetry = self._provider.probe_all(candidates)
-            except (OSError, TelemetryError):
-                if strict:
-                    raise RuntimeError(
-                        "GPU telemetry unavailable for strict claim"
-                    ) from None
+            except (OSError, TelemetryError) as exc:
+                raise TelemetryError(
+                    f"GPU telemetry unavailable for {idle_profile} claim"
+                ) from exc
 
             selected: list[str] = []
             for uuid in candidates:
-                sample = telemetry.get(uuid)
-                if sample is not None and not is_telemetry_idle(
-                    sample,
+                if not fleet_idle(
+                    telemetry.get(uuid),
+                    uuid,
+                    self._units[uuid],
+                    since,
                     profile=idle_profile,
-                    clean_vram=strict,
                 ):
                     continue
-                self._signals.release_with_lock(uuid)
                 selected.append(uuid)
                 if len(selected) == request.count:
                     break
 
             if len(selected) < request.count:
-                raise RuntimeError(
+                raise ResourceBusyError(
                     f"Requested {request.count} idle GPU(s), but only "
                     f"{len(selected)} passed telemetry verification"
                 )
 
             chosen = tuple(selected)
+            for uuid in chosen:
+                if self._signals.release_with_lock(uuid) is not None:
+                    raise RuntimeError("GPU standby signal teardown failed")
             self._leases[request.lease_id] = (request.holder, request.role, chosen)
             for uuid in chosen:
                 self._unit_lease[uuid] = request.lease_id

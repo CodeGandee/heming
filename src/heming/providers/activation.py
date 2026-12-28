@@ -127,7 +127,9 @@ def configure(s: Session, agents: list[Agent], files: dict[str, Json]) -> None:
         require(plugin is not None, "unknown_provider")
         assert plugin is not None
         if s.command == "retire":
-            plugin.retire(s, None)
+            # Only the run finalizer may retire the whole provider.
+            require(len(agents) == 1, "retirement_scope")
+            plugin.retire(s, agents[0])
         elif s.applying:
             plugin.reconcile(s, agents, files)
         else:

@@ -39,6 +39,7 @@ from heming.plugins import (
     PluginRegistry,
     ResourceAllocation,
     ResourceBackendPlugin,
+    ResourceBusyError,
     ResourceClaimSpec,
     get_registry,
 )
@@ -594,8 +595,8 @@ class RunState:
         if requested_ids is not None:
             by_norm = {normalize_resource_id(r.resource_id): r for r in candidates}
             chosen: list[ResourceDeviceRecord] = []
-            for raw in requested_ids:
-                res = by_norm.get(normalize_resource_id(raw))
+            for key in dict.fromkeys(map(normalize_resource_id, requested_ids)):
+                res = by_norm.get(key)
                 if res is None:
                     return []
                 chosen.append(res)
@@ -612,7 +613,7 @@ class RunState:
             and r.matches_pin(role, holder)
         ]
 
-    def _can_grant_locked(self, lease: LeaseRecord) -> list[str] | None:
+    def _claim_candidates_locked(self, lease: LeaseRecord) -> list[str] | None:
         for name, count in lease.slots_requested.items():
             slot = self._slots.get(name)
             if slot is None or slot.available < count:
@@ -627,36 +628,79 @@ class RunState:
             exclude_ids=lease.exclude_resource_ids,
         )
         available = [
-            rid
-            for rid in compatible
-            if self._resources[rid].is_available_for_claim()
+            rid for rid in compatible if self._resources[rid].is_available_for_claim()
         ]
         if len(available) < lease.resources_requested:
             return None
-        return available[: lease.resources_requested]
+        # Only the backend can check live availability across these candidates.
+        return available
 
-    def _grant_lease_locked(self, lease: LeaseRecord, selected_ids: list[str]) -> None:
-        now = self._clock()
-        mono = self._mono()
-        if selected_ids and self._backend is not None:
-            claim_spec = ResourceClaimSpec(
-                lease_id=lease.lease_id,
-                holder=lease.holder,
-                role=lease.role,
-                count=len(selected_ids),
-                requested_ids=tuple(selected_ids),
-                eligible_ids=lease.eligible_resource_ids,
-                exclude_ids=lease.exclude_resource_ids,
-                options={"strict": lease.strict, "idle_profile": lease.idle_profile},
-            )
-            allocation = self._backend.claim(claim_spec)
+    def _cancel_queued_locked(self, lease: LeaseRecord, reason: str) -> None:
+        lease.status = "cancelled"
+        lease.end_reason = reason
+        lease.released_at = self._clock()
+        lease.ready_event.set()
+        self._emit("lease_cancelled", lease_id=lease.lease_id, reason=reason)
+
+    def _claim_backend_locked(
+        self, lease: LeaseRecord, candidates: list[str]
+    ) -> ResourceAllocation | None:
+        backend = self._backend
+        if backend is None:
+            raise RuntimeError("Missing resource backend")
+        spec = ResourceClaimSpec(
+            lease_id=lease.lease_id,
+            holder=lease.holder,
+            role=lease.role,
+            count=lease.resources_requested,
+            requested_ids=tuple(candidates),
+            eligible_ids=lease.eligible_resource_ids,
+            exclude_ids=lease.exclude_resource_ids,
+            options={"strict": lease.strict, "idle_profile": lease.idle_profile},
+        )
+        try:
+            allocation = backend.claim(spec)
+        except ResourceBusyError:
+            return None
+        try:
+            ids = set(allocation.unit_ids)
+            if (
+                allocation.kind != backend.kind
+                or len(allocation.unit_ids) != spec.count
+                or len(ids) != spec.count
+                or not ids.issubset(candidates)
+            ):
+                raise ValueError("Backend returned an invalid resource selection")
+            env = dict(allocation.env_vars)
+            metadata = dict(allocation.metadata)
+        except Exception:
+            backend.release(lease.lease_id, allocation, reason="invalid_allocation")
+            raise
+        lease.env = env
+        lease.metadata.update(metadata)
+        return allocation
+
+    def _try_grant_locked(self, lease: LeaseRecord) -> None:
+        candidates = self._claim_candidates_locked(lease)
+        if candidates is None:
+            return
+        granted_ids: list[str] = []
+        if candidates:
+            try:
+                allocation = self._claim_backend_locked(lease, candidates)
+            except Exception as exc:  # noqa: BLE001 -- plugin failures must terminate the claim
+                logging.getLogger(__name__).error(
+                    "Resource claim %s failed (%s)", lease.lease_id, type(exc).__name__
+                )
+                self._cancel_queued_locked(lease, "resource_backend_error")
+                return
+            if allocation is None:
+                return
             self._allocations[lease.lease_id] = allocation
             granted_ids = list(allocation.unit_ids)
-            lease.env = dict(allocation.env_vars)
-            lease.metadata.update(allocation.metadata)
-        else:
-            granted_ids = list(selected_ids)
 
+        now = self._clock()
+        mono = self._mono()
         for rid in granted_ids:
             res = self._resources[rid]
             res.status = "LEASED"
@@ -699,17 +743,9 @@ class RunState:
             for lease in self._queued_leases_locked():
                 if self._lifecycle == "draining" and not lease.from_admin_socket:
                     continue
-                selected = self._can_grant_locked(lease)
-                if selected is None:
-                    continue
-                try:
-                    self._grant_lease_locked(lease, selected)
+                self._try_grant_locked(lease)
+                if lease.status != "queued":
                     changed = True
-                except Exception as exc:  # noqa: BLE001
-                    logging.getLogger(__name__).debug(
-                        "Failed to grant queued lease %s: %s", lease.lease_id, exc
-                    )
-                    continue
             if changed:
                 self._persist_locked()
 
@@ -805,24 +841,19 @@ class RunState:
                 slots=dict(lease.slots_requested),
             )
 
-            selected = self._can_grant_locked(lease)
-            if selected is not None:
-                self._grant_lease_locked(lease, selected)
-                self._persist_locked()
+            self._try_grant_locked(lease)
+            if lease.status == "queued" and req.nonblock:
+                self._cancel_queued_locked(lease, "busy")
+            self._persist_locked()
+            if lease.status == "granted":
                 return 200, lease.to_grant_dict()
-
-            if req.nonblock:
-                lease.status = "cancelled"
-                lease.end_reason = "busy"
-                lease.released_at = self._clock()
-                lease.ready_event.set()
-                self._emit("lease_cancelled", lease_id=lease_id, reason="busy")
-                self._persist_locked()
+            if lease.end_reason == "resource_backend_error":
+                raise StateError(500, "resource_backend_error", "Resource claim failed")
+            if lease.end_reason == "busy":
                 raise StateError(
                     409, "busy", "No free capacity available for non-blocking claim"
                 )
 
-            self._persist_locked()
             wait_budget = (
                 min(req.wait_s, self._config.long_poll_max_s)
                 if req.wait_s is not None
@@ -862,15 +893,7 @@ class RunState:
                     lease, status="cancelled", reason="unacknowledged_delivery"
                 )
             elif lease.status == "queued":
-                lease.status = "cancelled"
-                lease.end_reason = "unacknowledged_delivery"
-                lease.released_at = self._clock()
-                lease.ready_event.set()
-                self._emit(
-                    "lease_cancelled",
-                    lease_id=lease_id,
-                    reason="unacknowledged_delivery",
-                )
+                self._cancel_queued_locked(lease, "unacknowledged_delivery")
             self._persist_locked()
         self._dispatch_queue()
 
@@ -1057,11 +1080,7 @@ class RunState:
                 )
                 self._persist_locked()
             elif lease.status == "queued":
-                lease.status = "cancelled"
-                lease.end_reason = reason or "released_while_queued"
-                lease.released_at = self._clock()
-                lease.ready_event.set()
-                self._emit("lease_cancelled", lease_id=lease_id, reason=lease.end_reason)
+                self._cancel_queued_locked(lease, reason or "released_while_queued")
                 self._persist_locked()
             result = {
                 "lease_id": lease.lease_id,
@@ -1092,11 +1111,7 @@ class RunState:
             if not from_admin and lease.holder != caller_id:
                 raise StateError(403, "forbidden", "Lease belongs to another holder")
             if lease.status == "queued":
-                lease.status = "cancelled"
-                lease.end_reason = "cancelled"
-                lease.released_at = self._clock()
-                lease.ready_event.set()
-                self._emit("lease_cancelled", lease_id=lease_id, reason="cancelled")
+                self._cancel_queued_locked(lease, "cancelled")
                 self._persist_locked()
             elif lease.status == "granted":
                 self._release_granted_locked(

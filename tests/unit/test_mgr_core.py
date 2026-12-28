@@ -358,6 +358,12 @@ def test_resource_backend_plugin_allocation_fencing_and_deadline(
         assert len(state.get_status()["resources"]) == 2
         assert state.role_priorities["verifier"] == 90
 
+        with pytest.raises(StateError) as duplicate:
+            state.claim_lease(
+                ClaimRequest(holder="w1", resources=2, resource_ids=["ACC-0", "acc-0"])
+            )
+        assert duplicate.value.error_code == "unsatisfiable"
+
         # Fence ACC-0 so only ACC-1 can be allocated.
         fenced = state.fence_resource("ACC-0", owner="watchdog", reason="maintenance")
         assert fenced["fenced"] is True
@@ -387,6 +393,61 @@ def test_resource_backend_plugin_allocation_fencing_and_deadline(
         unfenced = state.unfence_resource("ACC-0", owner="watchdog")
         assert unfenced["fenced"] is False
         assert unfenced["remaining_owners"] == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("count", "returned_ids"),
+    [
+        pytest.param(1, None, id="exception"),
+        pytest.param(1, ("ACC-0", "ACC-1"), id="too-many"),
+        pytest.param(1, ("ACC-1",), id="ineligible"),
+        pytest.param(2, ("ACC-0", "ACC-0"), id="duplicate"),
+    ],
+)
+def test_backend_failure_cancels_claim_and_preserves_capacity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+    returned_ids: tuple[str, ...] | None,
+) -> None:
+    """A failed backend claim cannot acquire slots or be retried after recovery."""
+    backend = _DummyResourceBackend()
+    cfg = ServeConfig(run_id="reject-claim", slots={"worker": 1})
+    store = ManagerStore(tmp_path / "run", cfg)
+    request = ClaimRequest(
+        holder="w1",
+        stable_id="rejected",
+        resources=count,
+        eligible_resource_ids=["ACC-0"] if count == 1 else None,
+        slots={"worker": 1},
+        nonblock=True,
+    )
+
+    def fail_claim(spec: ResourceClaimSpec) -> ResourceAllocation:
+        if returned_ids is None:
+            raise RuntimeError("private diagnostic")
+        return ResourceAllocation(kind=backend.kind, unit_ids=returned_ids)
+
+    try:
+        state = RunState(cfg, store=store, resource_backend=backend)
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "claim", fail_claim)
+            with pytest.raises(StateError) as err:
+                state.claim_lease(request)
+        assert err.value.error_code == "resource_backend_error"
+        assert "private diagnostic" not in err.value.detail
+        if returned_ids is not None:
+            assert backend.released == [("rejected", "invalid_allocation")]
+        assert state.get_queue()["queue"] == []
+        restored = RunState(cfg, store=store, resource_backend=backend)
+        restored.set_slot("worker", 2)
+        _, replay = restored.claim_lease(request)
+        assert replay["status"] == "cancelled"
+        assert replay["end_reason"] == "resource_backend_error"
+        assert restored.get_slot("worker")["in_use"] == 0
+        assert not backend.allocated
     finally:
         store.close()
 

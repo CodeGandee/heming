@@ -77,6 +77,8 @@ Key helpers in `heming.plugins`:
   - `validate_consumer_view(service_name, assignment, view, *, effective_endpoint) -> None` — validate derived consumer blocks in `run-service/config.yaml`.
   - `preflight(session, agents) -> None`, `reconcile(session, agents, files) -> None`, `verify(session, agents, files) -> None`, `export(session, agents, files) -> dict[str, Any]`, `retire(session, agent=None) -> None` — provider lifecycle hooks invoked by `heming-support-mgr`.
 
+For managed services, `retire(session, agent)` revokes only the selected member's access. Run retirement handles each remaining member before calling `retire(session, None)` for run-wide cleanup. Make both operations idempotent so interrupted cleanup can resume safely.
+
 ---
 
 ## SPI 3: `FacilityPlugin` (`heming.facilities`)
@@ -115,6 +117,8 @@ Key helpers in `heming.plugins`:
   - `status() -> dict[str, Any]`
   - `on_deadline(lease_id, allocation) -> dict[str, Any]` — backend settlement hook invoked on lease or window deadline expiry.
   - `close() -> None`
+
+The manager passes all permitted, locally available candidates in `requested_ids`, in order. The backend checks live availability and returns exactly `count` distinct IDs from those candidates. A failed claim must leave no units allocated. Raise `heming.plugins.ResourceBusyError` for temporary contention. Waiting requests can then retry, while nonblocking requests receive HTTP 409 `busy` and leave the queue. Other exceptions terminate the claim with `resource_backend_error`.
 
 ---
 

@@ -72,6 +72,7 @@ from .resources import (
     BaseResourceBackendPlugin,
     ResourceAllocation,
     ResourceBackendPlugin,
+    ResourceBusyError,
     ResourceClaimSpec,
     ResourceUnit,
 )
@@ -123,6 +124,7 @@ __all__ = [
     "PostgresqlProviderPlugin",
     "ResourceAllocation",
     "ResourceBackendPlugin",
+    "ResourceBusyError",
     "ResourceClaimSpec",
     "ResourceUnit",
     "RouteContext",

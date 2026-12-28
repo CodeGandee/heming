@@ -335,7 +335,7 @@ def _retire(s: Session, agent: Agent) -> None:
             if s.existing:
                 s.detach("token/" + aid)
             else:
-                activation.configure(s, [], {})
+                activation.configure(s, [agent], {})
     for name in _extension_services(s):
         if name in configured_services():
             continue

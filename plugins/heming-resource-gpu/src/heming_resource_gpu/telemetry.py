@@ -526,8 +526,10 @@ def fleet_idle(
     uuid: str,
     index: int,
     since: float,
+    *,
+    profile: IdleProfile = "strict",
 ) -> bool:
-    """Require an independent, positively clean fleet handoff sample."""
+    """Require a fresh, identified idle sample, defaulting to strict handoff."""
     return (
         sample is not None
         and sample.uuid == uuid
@@ -535,8 +537,8 @@ def fleet_idle(
         and since <= sample.probed_at <= time.monotonic()
         and sample.memory_verified
         and sample.memory_used_mib >= 0
-        and sample.utilization_pct == 0
-        and is_telemetry_idle(sample, profile="strict", clean_vram=True)
+        and (profile != "strict" or sample.utilization_pct == 0)
+        and is_telemetry_idle(sample, profile=profile, clean_vram=profile == "strict")
     )
 
 
