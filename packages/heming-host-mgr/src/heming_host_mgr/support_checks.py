@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from heming.campaign import uds_request, validate_release_assessment_dir
 from heming.campaign.operator_proofs import OperatorProofError, verify_proofs
+from heming.campaign.supervisor import SupervisorError, verify_manager_status
 from heming.mgr.admin_auth import admin_token
 from heming.mgr.web_policy import PROVIDERS
 from heming.plugins.selection import selected
@@ -20,6 +21,7 @@ from heming.support_installation import ENV_PREFIX
 from .deployment import Deployment, attachment_generation, save
 from .provider_actions import operation as provider_operation
 from .python_projects import inspection_identity
+from .runtime_plan import manager_idle
 from .support_access import withdraw_worker
 from .support_inputs import (
     Blocked,
@@ -535,15 +537,13 @@ def _manager_idle(dep: Deployment, deadline: float) -> None:
             token=admin_token(dep.run),
             timeout_s=_remaining(deadline),
         ).body
-        require(
-            status["run_id"] == dep.request.run_id
-            and not status["leases"]
-            and status["queue_depth"] == 0
-            and status.get("unresolved_operations") == 0
-            and not any(slot["in_use"] for slot in status["slots"].values())
-            and status.get("stale") is False,
-            "manager still busy",
-        )
+        try:
+            verify_manager_status(
+                status, dep.request.run_id, dep.record["manager_backend"]
+            )
+        except SupervisorError as exc:
+            raise Blocked("unverified manager status") from exc
+        require(manager_idle(status), "manager still busy")
 
 
 def _cutoff(dep: Deployment, deadline: float) -> Object:
@@ -672,7 +672,12 @@ def _stop(dep: Deployment, deadline: float) -> Object:
         token=admin_token(dep.run),
         timeout_s=_remaining(deadline),
     ).body
-    require(response.get("state") == "stopped", "logical stop unconfirmed")
+    require(
+        response.get("run_id") == dep.request.run_id
+        and response.get("state") == response.get("effective_state") == "stopped"
+        and response.get("stale", False) is False,
+        "logical stop unconfirmed",
+    )
     return expected
 
 

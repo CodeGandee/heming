@@ -440,6 +440,43 @@ def prepare(
     }
 
 
+def manager_idle(status: Object) -> bool:
+    """Check live work after verifying the admin response's run and storage.
+
+    Parameters
+    ----------
+    status : dict
+        Current administrative status from the authenticated manager socket.
+        Only snapshot responses are expected to include a stale marker.
+    """
+    slots = status.get("slots")
+    resources = status.get("resources")
+    return (
+        status.get("stale", False) is False
+        and status.get("effective_state") == status["state"]
+        and status.get("leases") == []
+        and all(
+            type(status.get(key)) is int and status[key] == 0
+            for key in ("queue_depth", "unresolved_operations")
+        )
+        and isinstance(slots, dict)
+        and all(
+            isinstance(slot, dict)
+            and type(slot.get("in_use")) is int
+            and slot["in_use"] == 0
+            and slot.get("holders") == []
+            for slot in slots.values()
+        )
+        and isinstance(resources, list)
+        and all(
+            isinstance(resource, dict)
+            and resource.get("lease_id", "") is None
+            and resource.get("holder", "") is None
+            for resource in resources
+        )
+    )
+
+
 def control(run: Path, action: str, *, timeout: float, wait: bool) -> Object:
     """Reconnect to a run without acquiring a PID or starting host processes.
 
@@ -552,11 +589,7 @@ def control(run: Path, action: str, *, timeout: float, wait: bool) -> Object:
         state = status()
         if (
             state["state"] == "draining"
-            and state.get("stale") is False
-            and not state["leases"]
-            and not state["queue_depth"]
-            and state.get("unresolved_operations") == 0
-            and not any(s["in_use"] for s in state["slots"].values())
+            and manager_idle(state)
             and time.monotonic() < deadline
         ):
             return {"lifecycle": transition, "drained": True, "final_status": state}
