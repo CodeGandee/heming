@@ -18,7 +18,13 @@ from heming.plugins.selection import selected
 from heming.python_env import PythonBindings
 
 from .containers import Registration, fingerprint, parse_contract
-from .deployment import Deployment, attachment_generation, manager_inputs, save
+from .deployment import (
+    WORKER_SOCKET,
+    Deployment,
+    attachment_generation,
+    manager_inputs,
+    save,
+)
 from .python_projects import validate_project_mounts
 from .support_access import SERVICE_UID, WORKER_UID
 from .support_inputs import (
@@ -144,7 +150,7 @@ def prepare(
     raw.update(
         socks_dir="/run/heming/socks",
         admin_socket_path="/run/heming/private/admin.sock",
-        agent_socket_path="/run/heming-mgr/agent.sock",
+        agent_socket_path=str(WORKER_SOCKET),
         host_binding={
             "registration": name,
             "generation": generation,
@@ -236,7 +242,7 @@ def prepare(
     mounts.update(account_mounts(dep, workers["image"], create=create))
     private: dict[str, tuple[Path, bool]] = {
         "/run/heming": (state, False),
-        "/run/heming-mgr": (agent, False),
+        str(WORKER_SOCKET.parent): (agent, False),
         "/run/heming/private": (admin, False),
         "/run/heming/exchange": (exchange, False),
         "/opt/heming/config": (config, True),

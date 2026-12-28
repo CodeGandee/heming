@@ -1067,6 +1067,7 @@ def build_run_manifest(
     config: RunConfig,
     *,
     write_files: bool = True,
+    container_workers: bool = False,
 ) -> RunManifest:
     """Materialize a validated :class:`RunManifest` and its private config files.
 
@@ -1077,6 +1078,9 @@ def build_run_manifest(
     write_files
         When ``True``, write ``heming-run-mgr-serve.yaml``, per-agent configs,
         and ``run-manifest.json`` atomically to disk.
+    container_workers
+        Write the mounted agent socket in worker clients. Local clients use
+        the host socket by default. The manager retains both bindings.
 
     Returns
     -------
@@ -1161,7 +1165,9 @@ def build_run_manifest(
             agent_yaml = {
                 "run_id": config.run_id,
                 "agent_id": agent_id,
-                "socket": str(sockets["resource_agent"].host_path),
+                "socket": spec.socket
+                if container_workers
+                else str(sockets["resource_agent"].host_path),
                 "token": resolved_tokens[agent_id],
                 "on_contention": spec.on_contention,
                 "max_retries": spec.max_retries,

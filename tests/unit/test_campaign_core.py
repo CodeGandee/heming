@@ -34,6 +34,7 @@ from heming.campaign.release_gate import (
     evaluate_release_gate,
     validate_release_assessment_dir,
 )
+from heming.mgr.config import load_config_file
 from heming.plugins import (
     AuditCheckSpec,
     AuditFinding,
@@ -163,6 +164,10 @@ def test_manifest_build_load_transport_and_mount_isolation(tmp_path: Path) -> No
         assert reloaded.run_id == manifest.run_id
         assert reloaded.slots == {"cpu_eval": 2}
         assert set(reloaded.agents) == {"w1", "w2"}
+        for member in reloaded.agents.values():
+            assert load_config_file(member.config_path)["socket"] == str(
+                reloaded.socket_path("resource_agent")
+            )
 
         # Single-file agent.sock bind mount passes validation.
         agent_mount = agent_socket_bind_mount(reloaded)

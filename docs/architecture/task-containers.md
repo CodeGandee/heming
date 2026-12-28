@@ -27,6 +27,8 @@ The task image starts its reviewed entrypoint under the assigned unprivileged UI
 
 Set `RUN` to the absolute bound run directory, `TARGET` to the private host configuration and `OWNER` to the controller identity. Complete the worker Python preparation using this target before staging.
 
+The managed worker client at `.heming/heming-run-mgr.yaml` uses `/run/heming-mgr/agent.sock` inside the agent container. Its parent directory is a dedicated bind. The operator verifies this path, the member identity and the token against the manifest before launch. Leave the private administrator socket and host campaign sockets outside the worker configuration.
+
 ```sh
 heming-host-mgr support stage --run-dir "$RUN" --host-config "$TARGET" --dry-run
 heming-host-mgr support stage --run-dir "$RUN" --host-config "$TARGET"

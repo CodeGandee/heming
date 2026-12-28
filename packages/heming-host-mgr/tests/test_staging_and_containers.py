@@ -18,6 +18,7 @@ from heming.fleet import binding, materials, scaffold
 from heming.fleet.binding_models import starter_bindings
 from heming.fleet.common import read_yaml, yaml_bytes
 from heming.lifecycle import DeploymentScope, Startup
+from heming.mgr.config import load_config_file
 from heming.python_env import resolve_instantiation
 from heming_fleet_mgr.catalog import installed_catalog
 from heming_host_mgr.containers import (
@@ -28,6 +29,7 @@ from heming_host_mgr.containers import (
     read_object,
     validate_container,
 )
+from heming_host_mgr.deployment import Deployment
 from heming_host_mgr.host_target import read_target
 from heming_host_mgr.launch_records import Diagnostic, LaunchProgress, LaunchRecord
 from heming_host_mgr.python_projects import (
@@ -39,6 +41,7 @@ from heming_host_mgr.python_projects import (
 from heming_host_mgr.python_templates import validate_worker_manifest
 from heming_host_mgr.staging import deploy
 from heming_host_mgr.support_inputs import Blocked
+from heming_host_mgr.support_workers import worker_plan
 from heming_host_mgr.wave import original_deadline
 from heming_host_mgr.websearch_state import (
     inspect_state,
@@ -326,10 +329,10 @@ def test_launch_records_and_wave_helpers(tmp_path: Path) -> None:
     )
 
 
-def test_pure_cpu_fleet_stage_preview_with_personas_and_open_comms(
+def test_pure_cpu_fleet_stage_with_personas_and_open_comms(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End-to-end pure-CPU scaffold -> specialize -> freeze -> bind -> host stage dry-run."""
+    """Preview, publish and recheck a managed fleet without contacting providers."""
     templates = tmp_path / "templates"
     scaffold.scaffold("template", templates)
 
@@ -461,6 +464,48 @@ def test_pure_cpu_fleet_stage_preview_with_personas_and_open_comms(
     ):
         monkeypatch.setenv("HEMING_MGR_SOCKS_DIR", short_socks)
         preview = deploy(run_dir, host_cfg, dry_run=True)
+        assert not (run_dir / "run-manifest.json").exists()
+        published = deploy(run_dir, host_cfg, dry_run=False)
+        assert published["status"] == "staged"
+        dep = Deployment.load(run_dir)
+        assert dep.manifest
+        original = {k: _sha256(m.config_path) for k, m in dep.manifest.agents.items()}
+        assert deploy(run_dir, host_cfg, dry_run=False) == published
+        manager = dep.manifest.manager_config()
+        for actor in dep.request.agents:
+            aid = actor.agent_id
+            member = dep.manifest.agents[aid]
+            path = Path(actor.worker_dir) / ".heming" / "heming-run-mgr.yaml"
+            assert _sha256(path) == original[aid]
+            client = load_config_file(path)
+            assert client["agent_id"] == aid
+            assert client["token"] == manager.agent_tokens[aid]
+            assert client["socket"] == member.socket == "/run/heming-mgr/agent.sock"
+        live = {"container_id": None, "installations": []}
+        dep.publish("ready-to-provision", live)
+        dep = Deployment.load(run_dir)
+        with patch("heming_host_mgr.support_workers.container", return_value=live):
+            plan = worker_plan(dep, time.monotonic() + 30)
+            assert (
+                worker_plan(dep, time.monotonic() + 30, create=False)["plan"]
+                == plan["plan"]
+            )
+        projected = json.loads(
+            (run_dir / "run-service/config/private/manager.json").read_bytes()
+        )
+        assert projected["agent_socket_path"] == client["socket"]
+        mounted = json.loads(Path(plan["plan"]).read_bytes())["config"]["roles"][
+            "agent"
+        ]["mounts"]
+        assert mounted["/run/heming-mgr"] == [
+            str(dep.manager_socket("agent").parent),
+            False,
+        ]
+        altered = load_config_file(member.config_path)
+        altered["socket"] = manager.admin_socket_path
+        member.config_path.write_bytes(yaml_bytes(altered))
+        with pytest.raises(Blocked):
+            Deployment.load(run_dir)
 
     assert preview["status"] == "preview"
     assert preview["fleet_id"] == bindings.fleet_id

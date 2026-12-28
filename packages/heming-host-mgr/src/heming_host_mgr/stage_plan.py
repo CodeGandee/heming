@@ -19,6 +19,7 @@ from heming.mgr.admin_auth import provision_admin
 from heming.mgr.config import StateStoreConfig, load_config_file
 from heming.plugins import DEFAULT_ROLE_PRIORITIES
 
+from .deployment import WORKER_SOCKET
 from .endpoint_inputs import _lookup
 from .host_target import HostTarget
 from .support_inputs import (
@@ -142,6 +143,7 @@ def campaign(selection: Selection, run: Path, *, publish: bool) -> RunManifest:
         resource_backend=schedule.get("resource_backend"),
         resource_config=dict(schedule.get("resource_config", {})),
         agent_ids=tuple(sorted(transports)),
+        agent_container_socket_path=str(WORKER_SOCKET),
         socks_root=checked_path(runtime["socks_dir"])
         if runtime.get("socks_dir")
         else None,
@@ -158,6 +160,7 @@ def campaign(selection: Selection, run: Path, *, publish: bool) -> RunManifest:
     manifest = build_run_manifest(
         config,
         write_files=publish,
+        container_workers=True,
     )
     if publish:
         path = manifest.mgr_config_path

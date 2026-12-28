@@ -33,6 +33,8 @@ from .support_inputs import (
     require,
 )
 
+WORKER_SOCKET = Path("/run/heming-mgr/agent.sock")
+
 
 def attachment_generation(record: Object) -> int:
     """Select the live Docker generation separately from the provider revision.
@@ -164,6 +166,7 @@ def _manager_config(manifest: RunManifest) -> ServeConfig:
         raise Blocked("invalid manager configuration or private state_store") from None
     require(
         cfg.run_id == manifest.run_id
+        and cfg.agent_container_socket_path == str(WORKER_SOCKET)
         and cfg.admin_socket_path == str(manifest.socket_path("resource_admin"))
         and cfg.agent_socket_path == str(manifest.socket_path("resource_agent"))
         and cfg.resource_backend == manifest.resource_backend,

@@ -11,7 +11,7 @@ from pathlib import Path
 from heming.accounts import account_digest, worker_uids
 from heming.mgr.sockets import operator_acl
 
-from .deployment import Deployment, save
+from .deployment import WORKER_SOCKET, Deployment, save
 from .support_access import SERVICE_UID, _acl, grant
 from .support_inputs import Object, checked_path, document, require
 
@@ -263,12 +263,13 @@ def check_member_access(dep: Deployment, aid: str, run: Callable[..., bytes]) ->
     run(
         "sh",
         "-ec",
-        'for item do test -w "$item" || exit 1; done; test -w /run/heming-mgr/agent.sock',
+        'for item do test -w "$item" || exit 1; done',
         "check-own",
         row["cwd"],
         row["home"],
         row["project"],
         row["registry"],
+        str(WORKER_SOCKET),
     )
     private = [
         "/run/heming/private/admin.sock",
