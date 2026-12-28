@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import socket
 import stat
@@ -110,6 +111,104 @@ def configuration(path: Path = INIT_CONFIG) -> Message:
     ).is_absolute():
         raise ValueError("Worker registry must be scoped")
     return config
+
+
+def worker_identity(config: Message, payload: Message) -> Message:
+    """Resolve worker credentials exclusively from the protected account plan.
+
+    Parameters
+    ----------
+    config, payload
+        PID 1's startup settings and a root-authenticated launch message.
+
+    Returns
+    -------
+    dict
+        Verified Linux identity and launch paths.
+    """
+    forbidden = set(payload) - {"member", "action", "probe", "argv", "cwd", "env"}
+    if forbidden:
+        raise ValueError("Unexpected launch input")
+    accounts = config.get("worker_accounts", {"mode": "shared"})
+    if accounts["mode"] == "shared" and not accounts.get("members"):
+        return {
+            "uid": WORKER,
+            "gid": WORKER,
+            "name": "heming-worker",
+            "groups": [],
+            "home": config["worker_environment"].get("HOME", "/home/heming-worker"),
+            "cwd": payload.get("cwd") or "/home/heming-worker",
+            "registry": config["worker_environment"]["HOUMAO_GLOBAL_REGISTRY_DIR"],
+        }
+    if accounts["mode"] != "per-agent":
+        raise PermissionError("Invalid worker account selection")
+    aid = identifier(payload.get("member"))
+    member: Message = accounts["members"][aid]
+    if payload.get("cwd") not in (None, member["cwd"]):
+        raise PermissionError("Unbound working directory")
+    from heming.accounts import Identity
+
+    identity = Identity.model_validate(
+        {k: member[k] for k in ("name", "uid", "gid", "groups")}
+    )
+    current = pwd.getpwuid(identity.uid)
+    if (
+        current.pw_gid != identity.gid
+        or current.pw_name != identity.name
+        or current.pw_dir != member["home"]
+        or set(os.getgrouplist(identity.name, identity.gid))
+        != {identity.gid, *identity.groups}
+    ):
+        raise PermissionError("Worker account drift")
+    for field in ("cwd", "home", "registry", "project"):
+        path = Path(member[field])
+        if (
+            not path.is_absolute()
+            or path.resolve(strict=True) != path
+            or not path.is_dir()
+        ):
+            raise PermissionError("Invalid member path")
+    return member
+
+
+def verify_account_maps(config: Message) -> None:
+    """Check the actual container account database and identity mappings.
+
+    Parameters
+    ----------
+    config
+        Protected PID 1 startup record for this attachment generation.
+    """
+    members = config.get("worker_accounts", {}).get("members", {})
+    if not members:
+        return
+    for filename in ("passwd", "group"):
+        account_file = Path("/etc") / filename
+        info = account_file.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_mode & 0o022
+            or not os.statvfs(account_file).f_flag & os.ST_RDONLY
+        ):
+            raise PermissionError("Untrusted image accounts")
+    for kind in ("uid", "gid"):
+        mapping = [
+            tuple(map(int, line.split()))
+            for line in Path(f"/proc/self/{kind}_map").read_text().splitlines()
+        ]
+        principals = {m[kind] for m in members.values()} | {0, SERVICE}
+        if kind == "gid":
+            principals.update(group for m in members.values() for group in m["groups"])
+        if any(
+            not any(
+                inner == outer and inner <= value < inner + size
+                for inner, outer, size in mapping
+            )
+            for value in principals
+        ):
+            raise PermissionError("Remapped worker identity")
+    for aid in members:
+        worker_identity(config, {"member": aid})
 
 
 def peer(connection: socket.socket) -> tuple[int, int]:

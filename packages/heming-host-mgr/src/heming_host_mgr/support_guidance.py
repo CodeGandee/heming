@@ -19,7 +19,7 @@ from heming.fleet.system_skills import HARNESS, read_bundle
 from heming.mgr.admin_auth import admin_token
 from heming.mgr.catalog import command_catalog
 from heming.mgr.client import HemingMgrClient, HemingMgrError
-from heming.plugins import get_registry
+from heming.plugins.selection import selected
 from heming.python_env import PythonBindings, PythonPair, observe
 from heming.support import OPERATOR
 from heming.worker_guidance import (
@@ -32,7 +32,14 @@ from heming.worker_guidance import (
 )
 
 from .deployment import Deployment
-from .support_access import WORKER_UID, grant, worker_launch
+from .support_access import (
+    WorkerCommand,
+    as_member,
+    grant,
+    native_path,
+    worker_launch,
+    worker_uid,
+)
 from .support_inputs import (
     Blocked,
     Object,
@@ -130,6 +137,44 @@ def _verified_seed(
     return bound.seed
 
 
+def _public_workflow(assignment: Object, resource_revision: str) -> Object:
+    """Publish only the manager's verified roster and assignment contract.
+
+    Task-specific settings remain in the protected runtime. Persona cards are
+    projected through each member's allowed peer directory.
+    """
+    fields = (
+        "team",
+        "role",
+        "class",
+        "execution",
+        "houmao_profile",
+        "git_branch",
+        "workdir",
+        "python_environment",
+    )
+    task = assignment["task"]
+    public = {
+        **{k: assignment[k] for k in ("fleet_id", "run_id", "registration")},
+        "resource_revision": resource_revision,
+        "task": {
+            k: task[k] for k in ("task_id", "kind", "guidance_sha256") if k in task
+        },
+        "agents": {
+            aid: {k: agent[k] for k in fields if k in agent}
+            for aid, agent in assignment["agents"].items()
+        },
+        "teams": {
+            tid: {k: team[k] for k in ("definition", "roles", "charter") if k in team}
+            for tid, team in assignment["teams"].items()
+        },
+        "handoffs": assignment["handoffs"],
+    }
+    if communication := assignment.get("communication"):
+        public["communication_topology"] = communication["topology"]
+    return public
+
+
 def instruction_sources(selection: Selection) -> Object:
     """Validate the bound worker assignments without touching destination files.
 
@@ -150,8 +195,9 @@ def instruction_sources(selection: Selection) -> Object:
     harness = _harness(
         prepared, {a.agent_id for a in selection.request.agents}, fleet.docs
     )
-    assignment = fleet.assignment["task"]
-    seed = _verified_seed(prepared, fleet.assignment, fleet.guidance_binding_sha256)
+    workflow = _public_workflow(fleet.assignment, selection.request.revision)
+    assignment = workflow["task"]
+    seed = _verified_seed(prepared, workflow, fleet.guidance_binding_sha256)
     require(
         seed.by_instance.keys() <= fleet.docs["agents"].keys(),
         "unknown guidance target",
@@ -164,7 +210,6 @@ def instruction_sources(selection: Selection) -> Object:
     }
     if "kind" in assignment:
         task["kind"] = assignment["kind"]
-    workflow = {**fleet.assignment, "resource_revision": selection.request.revision}
     interval = fleet.docs["config"]["reminder_interval_seconds"]
     require(type(interval) is int and interval > 0, "invalid reminder interval")
     workers: Object = {}
@@ -207,7 +252,9 @@ def instruction_sources(selection: Selection) -> Object:
         "task_revision": _canonical(task),
         "provider": False,
         "interval": interval,
-        "catalog": _canonical(command_catalog(get_registry())),
+        "catalog": _canonical(
+            command_catalog(selected(selection.runtime.get("task_runtime", {})))
+        ),
     }
 
 
@@ -262,7 +309,7 @@ def _assignment(
 ) -> Object:
     """Project verified grants and only allowlisted fields into one revision."""
     plan = dep.record["instructions"]
-    registry = get_registry()
+    registry = selected({"extensions": dep.record.get("task_extensions", [])})
     catalog = command_catalog(registry)
     public = plan["assignment"]
     seed = _verified_seed(
@@ -394,6 +441,13 @@ def _assignment(
                 "unverified Observer API for " + aid,
             )
             origins["observer"] = model["base_url"]
+        for name, topic in registry.for_member(aid).facility_topics().items():
+            if (
+                (not topic.requires_branch or git_service)
+                and (not topic.requires_channels or channels)
+                and set(topic.required_origins) <= origins.keys()
+            ):
+                topics.append(name)
         persona_meta = {
             k: v
             for k, v in (
@@ -521,9 +575,10 @@ def prepare(dep: Deployment, deadline: float, mounts: list[Object]) -> Object:
     """
     controls = checked_path(dep.run / "worker-control")
     controls.mkdir(mode=0o700, exist_ok=True)
-    uid = dep.record.get("worker_uid", WORKER_UID)
-    grant(controls, uid, 5)
+    if dep.record["worker_accounts"]["mode"] == "shared":
+        grant(controls, dep.record["worker_uid"], 5)
     for member in dep.request.agents:
+        uid = worker_uid(dep, member.agent_id)
         path = checked_path(controls / (member.agent_id + ".json"))
         expected = {
             "agent_id": member.agent_id,
@@ -567,6 +622,7 @@ def _verify_visible_harness(
     expected: Object,
     run: Callable[..., bytes],
     prepared: Path,
+    project: Path,
 ) -> None:
     """Read the actual skill from the verified native home as the worker."""
     try:
@@ -595,7 +651,6 @@ def _verify_visible_harness(
         visible = matches[0].decode()
         canonical = run("realpath", "-e", visible).decode().rstrip("\n")
         if canonical != visible:
-            project = prepared / "houmao"
             registration = json.loads(
                 run(
                     "houmao-mgr",
@@ -681,7 +736,14 @@ def _verify_materials(
         "unverified custom prompt, guide or startup memo for " + aid,
     )
     if run:
-        _verify_visible_harness(aid, launch.get("home", ""), harness, run, prepared)
+        _verify_visible_harness(
+            aid,
+            launch.get("home", ""),
+            harness,
+            run,
+            prepared,
+            Path(native_path(dep, aid, "project")),
+        )
         require(
             run("sha256sum", str(files["guide"])).decode().split()[0]
             == hashes["guide"],
@@ -880,7 +942,7 @@ def _probe(
     command = _worker_cmd(
         home,
         "env",
-        f"HOUMAO_GLOBAL_REGISTRY_DIR={dep.run}/houmao-registry",
+        "HOUMAO_GLOBAL_REGISTRY_DIR=" + native_path(dep, aid, "registry"),
         "heming-run-mgr",
         "agent",
         *args,
@@ -890,7 +952,7 @@ def _probe(
         if delay:
             time.sleep(delay)
         try:
-            reply = json.loads(run(*command))
+            reply = json.loads(as_member(run, aid)(*command))
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
             raise Blocked(
                 "installed discovery failed for " + aid + " " + topic
@@ -998,7 +1060,12 @@ def _proof(
         "workers": {},
     }
 
-    material_reads = _harness_reads(run) if startup and run else run
+    command = run
+    material_reads = (
+        _harness_reads(run)
+        if startup and run and dep.record["worker_accounts"]["mode"] == "shared"
+        else run
+    )
     representatives: set[str] = set()
     if startup and (not control or control["desired"] != "hold"):
         grouped: dict[tuple[str, str], str] = {}
@@ -1037,7 +1104,13 @@ def _proof(
                 "discovered": [],
             }
         home = checked_path(member["workdir"])
-        materials = _verify_materials(dep, aid, home, run=material_reads)
+        run = as_member(command, aid) if command else None
+        materials = _verify_materials(
+            dep,
+            aid,
+            home,
+            run=as_member(material_reads, aid) if material_reads else None,
+        )
         probes = ["task", "topics", *member["topics"]]
         worker: Object = {
             "generation": member["generation"],
@@ -1343,15 +1416,15 @@ def synchronize_control(dep: Deployment, wave: Object, control: Object) -> None:
             dep, bound["mounts"], wave["native_bindings"], allow_partial=True
         )
         require(_canonical(publication) == binding, "restart guidance mismatch")
-        target = worker_launch(wave["target"]["container_id"])
-
-        def run(*args: str) -> bytes:
-            result = _invoke([*target, *args], until)
-            require(result.returncode == 0, "worker recovery command")
-            return result.stdout
+        dispatch = WorkerCommand(
+            wave["target"]["container_id"], next(iter(wave["native_bindings"])), until
+        )
+        run = dispatch
 
         _manager_probe(dep, run)
         for aid, expected in wave["native_bindings"].items():
+            run = WorkerCommand(dispatch.container, aid, until)
+            target = worker_launch(dispatch.container, member=aid)
             member = publication["members"][aid]
             launch = document(
                 checked_path(dep.run / "launch-receipts" / (aid + ".json"))

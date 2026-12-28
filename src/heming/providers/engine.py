@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 
 from pydantic import ValidationError
 
+from heming.plugins import using_registry
 from heming.support import (
     BUILTIN_SUPPORT_SERVICES,
     Agent,
@@ -18,6 +19,7 @@ from heming.support import (
     configured_services,
     postgres_dependent_services,
     resolve_service_plugin,
+    revision_for,
     support_ports,
 )
 from heming.support_installation import ENV_PREFIX, LOGS
@@ -69,9 +71,7 @@ def _select(request: Request, scope: str) -> list[Agent]:
 
 
 def _extension_services(s: Session) -> list[str]:
-    return [
-        name for name in sorted(s.services) if name not in BUILTIN_SUPPORT_SERVICES
-    ]
+    return [name for name in sorted(s.services) if name not in BUILTIN_SUPPORT_SERVICES]
 
 
 def _check_services(s: Session) -> None:
@@ -401,6 +401,8 @@ def _reconcile_extensions(
 
 
 def _run(s: Session, agents: list[Agent]) -> None:
+    from .task_grants import reconcile_task_grants
+
     s.receipt.prior_exports = exports.prior(s)
     _check_services(s)
     if s.command in {"doctor", "plan", "apply", "prepare", "activate"} and agents:
@@ -440,6 +442,7 @@ def _run(s: Session, agents: list[Agent]) -> None:
         return
     if s.command == "retire":
         if s.receipt.scope == "run":
+            reconcile_task_grants(s)
             for agent in agents:
                 _retire(s, agent)
             operator.retire(s)
@@ -532,6 +535,8 @@ def _run(s: Session, agents: list[Agent]) -> None:
             _reconcile_extensions(
                 s, agents, files, configured=configured, activating=False
             )
+    if not s.receipt.pending:
+        reconcile_task_grants(s)
     if s.receipt.pending:
         if s.command not in {"plan", "status", "show"}:
             raise Blocked("missing_prerequisite", retryable=True)
@@ -588,11 +593,25 @@ def deliver(command: str, payload: str, paths: Paths) -> Json:
 def _perform(
     command: str, scope: str, paths: Paths, payload: str | None = None
 ) -> tuple[Receipt, Json]:
+    with (
+        using_registry(paths.registry) if paths.registry is not None else nullcontext()
+    ):
+        return _perform_scoped(command, scope, paths, payload)
+
+
+def _perform_scoped(
+    command: str, scope: str, paths: Paths, payload: str | None
+) -> tuple[Receipt, Json]:
     result = Receipt()
     response: Json = {}
     field = "request"
     try:
-        request = Request.model_validate_json(paths.request.read_bytes())
+        data = paths.request.read_bytes()
+        if paths.registry is not None:
+            require(
+                revision_for(json.loads(data)) == paths.revision, "registration_scope"
+            )
+        request = Request.model_validate_json(data)
         require(request.registration_id == paths.registration_id, "run_identity")
         ports = support_ports()
         for name, provider in request.services.items():

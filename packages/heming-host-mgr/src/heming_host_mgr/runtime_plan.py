@@ -6,13 +6,15 @@ import os
 import time
 from pathlib import Path
 
+from heming.accounts import worker_uids
 from heming.campaign.supervisor import uds_request, verify_manager_status
+from heming.fleet.binding import native_revision, validate_bindings
 from heming.mgr import __version__
 from heming.mgr.admin_auth import admin_token
 from heming.mgr.sockets import operator_acl
 from heming.mgr.web_policy import PROVIDERS
 from heming.mgr.web_proxy import PROXY_ENV
-from heming.plugins import get_registry
+from heming.plugins.selection import selected
 from heming.python_env import PythonBindings
 
 from .containers import Registration, fingerprint, parse_contract
@@ -149,10 +151,27 @@ def prepare(
             "supervision_file": "/run/heming/supervision.json",
             "operator_uid": os.geteuid(),
             "control_root": str(dep.run),
+            "worker_accounts": dep.record["worker_accounts"],
             "worker_gid": WORKER,
             "worker_uid": WORKER,
         },
     )
+    require(runtime["plan_version"] == "v2", "unsupported role plan")
+    raw["host_binding"].update(
+        task_runtime=runtime["task_runtime"],
+        task_revision=runtime["task_revision"],
+        task_clients={
+            s["role"]: f"/etc/heming/tasks/{s['role']}.json"
+            for s in runtime["task_runtime"]["services"]
+        },
+    )
+    if "agent" in runtime["resource_bindings"]:
+        raw["host_binding"]["resource_attachment"] = {
+            "role": "agent",
+            "registration": name,
+            "generation": generation,
+            "socket": "/run/heming/resources/host.sock",
+        }
     if data is not None and binding is not None:
         raw["host_binding"]["websearch_directory"] = [binding.device, binding.inode]
     raw_dsn = manager.state_store.dsn_file
@@ -175,7 +194,9 @@ def prepare(
     admin = dep.manager_socket("admin").parent
     for folder in (state, exchange, admin):
         _directory(folder, {SERVICE_UID: 7}, create)
-    _directory(agent, {SERVICE_UID: 7, WORKER: 5}, create)
+    _directory(
+        agent, {SERVICE_UID: 7, **dict.fromkeys(worker_uids(dep.record), 5)}, create
+    )
     if create:
         os.setxattr(
             exchange,
@@ -210,6 +231,9 @@ def prepare(
         m["target"]: [m["source"], m["read_only"]] for m in workers["mounts"]
     }
     require(len(mounts) == len(workers["mounts"]), "overlapping worker destinations")
+    from .account_files import account_mounts
+
+    mounts.update(account_mounts(dep, workers["image"], create=create))
     private: dict[str, tuple[Path, bool]] = {
         "/run/heming": (state, False),
         "/run/heming-mgr": (agent, False),
@@ -297,6 +321,7 @@ def prepare(
             "websearch_startup": startup_file is not None,
             "websearch_proxy_handoff": manager.websearch.enabled,
             "worker_environment": workers["worker_environment"],
+            "worker_accounts": dep.record["worker_accounts"],
             **(
                 {
                     "chat_workers": chat_workers,
@@ -322,6 +347,15 @@ def prepare(
         create,
         public=True,
     )
+    native = None
+    if projects:
+        prepared = checked_path(runtime["instantiation"])
+        verified = validate_bindings(prepared)
+        require(
+            verified["config"]["task_revision"] == runtime["task_revision"],
+            "changed public task binding",
+        )
+        native = native_revision(prepared)
     _save(
         config / "capabilities.json",
         {
@@ -329,22 +363,40 @@ def prepare(
             "worker_uid": WORKER,
             "service_uid": SERVICE_UID,
             "capabilities": features,
+            "native_revision": native,
+            "member_capabilities": {
+                a.agent_id: [
+                    feature
+                    for feature in features
+                    if feature != "chat" or dep.request.chat_enabled(a)
+                ]
+                for a in dep.request.agents
+            },
+            "extensions": runtime["task_runtime"].get("extensions", []),
+            "worker_accounts": dep.record["worker_accounts"],
         },
         create,
         public=True,
     )
     peers = workers.get("support_peers", [])
+    from .role_plan import project_roles
+
+    accounts = dep.record.get("worker_accounts", {"mode": "shared", "members": {}})
     reg: Object = {
-        "version": "v1",
+        "version": "v2",
+        "task_runtime": runtime["task_runtime"],
+        "task_revision": runtime["task_revision"],
+        "worker_accounts": accounts,
+        "roles": project_roles(
+            root, runtime, mounts, accounts, SERVICE_UID, create=create
+        ),
         "fleet_id": dep.request.fleet_id,
         "run_id": dep.request.run_id,
         "worker_uid": WORKER,
         "service_uid": SERVICE_UID,
         "network": workers["network"],
         "support_digest": fingerprint(peers),
-        "image": workers["image"],
         "exchange": str(exchange),
-        "mounts": mounts,
         **(
             {"websearch_binding": binding.model_dump()}
             if data is not None and binding is not None
@@ -352,20 +404,23 @@ def prepare(
         ),
         **({"python_projects": projects} if projects else {}),
     }
-    parse_contract(Registration, reg)
+    registration = parse_contract(Registration, reg)
+    from .role_plan import project_provider_grants
+
+    project_provider_grants(dep, registration.roles, create=create)
     _save(root / "registration.json", reg, create)
     plan_path = root / "plan.json"
     plan = {
         "registration": name,
+        "version": "v2",
         "config": reg,
+        "receipt": dep.record["container_receipt"],
+        "closeout": str(root / "closeout.json"),
         "support_peers": peers,
     }
     if not create or plan_path.exists():
-        plan = document(checked_path(plan_path))
         require(
-            plan["config"] == reg
-            and plan["support_peers"] == peers
-            and plan["registration"] == name,
+            document(checked_path(plan_path)) == plan,
             "stale plan",
         )
     else:
@@ -454,7 +509,9 @@ def control(run: Path, action: str, *, timeout: float, wait: bool) -> Object:
                 "run unhealthy",
             )
         if action == "audit":
-            findings = get_registry().run_audit_hooks(
+            findings = selected(
+                {"extensions": dep.record.get("task_extensions", [])}
+            ).run_audit_hooks(
                 "qualification",
                 {
                     "run_id": dep.request.run_id,
@@ -492,6 +549,7 @@ def control(run: Path, action: str, *, timeout: float, wait: bool) -> Object:
             and state.get("stale") is False
             and not state["leases"]
             and not state["queue_depth"]
+            and state.get("unresolved_operations") == 0
             and not any(s["in_use"] for s in state["slots"].values())
             and time.monotonic() < deadline
         ):

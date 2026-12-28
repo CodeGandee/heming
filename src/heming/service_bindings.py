@@ -231,12 +231,20 @@ class ServiceBindings(_Binding):
         )
         registry = get_registry()
         known_names = service_kinds(registry)
+        extra = config.get("extra_services", {})
+        if not isinstance(extra, Mapping) or set(extra) - bindings.services.keys():
+            raise ValueError("extra_services requires selected providers")
+        for name in extra:
+            if name in config or name in BUILTIN_SERVICE_KINDS:
+                raise ValueError(
+                    f"extra_services.{name} conflicts with a built-in or top-level view"
+                )
         names_to_check = set(known_names) | set(bindings.services)
         for name in sorted(names_to_check):
-            if name not in config:
+            if name not in config and name not in extra:
                 continue
             item = bindings.services.get(name)
-            view = config[name]
+            view = extra[name] if name in extra else config[name]
             if not item or not isinstance(view, Mapping):
                 raise ValueError(f"services.{name} missing or inconsistent")
             provider = bindings.provider(name)
@@ -246,6 +254,13 @@ class ServiceBindings(_Binding):
                 if provider.endpoint is not None
                 else None
             )
+            if name in extra and (
+                view.get("provider", provider.kind) != provider.kind
+                or view.get("endpoint", endpoint) != endpoint
+            ):
+                raise ValueError(
+                    f"extra_services.{name} conflicts with selected provider or endpoint"
+                )
             plugin.validate_consumer_view(
                 name,
                 item.model_dump(),

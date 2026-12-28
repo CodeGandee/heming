@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import sys
+from copy import deepcopy
 from typing import Any
 
 import click
 
-from heming.commands import mount_cli_plugins
+from heming.plugins import PluginError, managed_registry, using_registry
 from heming.providers.engine import deliver, execute
 from heming.providers.session import Blocked, Paths, supervisor
 
@@ -20,14 +21,19 @@ class _Manager(click.Group):
         argv = kwargs.get("args", args[0] if args else sys.argv[1:])
         structured = isinstance(argv, (list, tuple)) and "--json" in argv
         try:
-            if not structured:
-                return super().main(*args, **kwargs)
-            kwargs["standalone_mode"] = False
-            status = super().main(*args, **kwargs)
+            # Commands registered for one invocation must never persist on the
+            # process-wide command tree (including nested command groups).
+            manager = deepcopy(self)
+            with using_registry(managed_registry([])):
+                if not structured:
+                    return click.Group.main(manager, *args, **kwargs)
+                kwargs["standalone_mode"] = False
+                status = click.Group.main(manager, *args, **kwargs)
             if status:
                 raise SystemExit(status)
         except (
             Blocked,
+            PluginError,
             OSError,
             ValueError,
             KeyError,
@@ -45,10 +51,28 @@ class _Manager(click.Group):
             raise SystemExit(1) from None
 
 
+def _registration(
+    ctx: click.Context, param: click.Parameter, value: str | None
+) -> str | None:
+    if value and not ctx.resilient_parsing:
+        ctx.obj = value
+        paths = _selected()
+        ctx.meta["paths"] = paths
+        if paths.registry is not None:
+            ctx.with_resource(using_registry(paths.registry))
+            assert isinstance(ctx.command, click.Group)
+            paths.registry.mount_cli_plugins("support", ctx.command)
+    return value
+
+
 @click.group(cls=_Manager)
 @click.version_option(__version__)
 @click.option(
-    "--registration", metavar="ID", help="Select the immutable run registration."
+    "--registration",
+    metavar="ID",
+    callback=_registration,
+    is_eager=True,
+    help="Select the immutable run registration.",
 )
 @click.pass_context
 def main(ctx: click.Context, registration: str | None) -> None:
@@ -57,10 +81,13 @@ def main(ctx: click.Context, registration: str | None) -> None:
 
 
 def _selected() -> Paths:
-    registration = click.get_current_context().obj
+    ctx = click.get_current_context()
+    if isinstance(paths := ctx.meta.get("paths"), Paths):
+        return paths
+    registration = ctx.obj
     if not registration:
         raise Blocked("registration_required")
-    return Paths.selected(registration)
+    return Paths.selected(registration, cli=True)
 
 
 @main.command()
@@ -175,9 +202,6 @@ def retire(as_json: bool) -> None:
     click.echo(receipt.model_dump_json(indent=None if as_json else 2))
     if receipt.outcome != "ok":
         raise click.exceptions.Exit(1)
-
-
-mount_cli_plugins(main, "support")
 
 
 if __name__ == "__main__":

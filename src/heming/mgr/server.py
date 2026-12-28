@@ -30,6 +30,7 @@ from heming.mgr.config import ServeConfig
 from heming.mgr.guidance import Guidance
 from heming.mgr.models import LifecycleState
 from heming.mgr.notices import NoticeJournal
+from heming.mgr.operations import Operations
 from heming.mgr.sockets import (
     RunSocketLayout,
     SocketBinding,
@@ -55,6 +56,7 @@ from heming.plugins import (
     get_registry,
     match_route,
 )
+from heming.plugins.selection import RUN_GROUPS, selected
 
 _MAX_BODY_BYTES = 1024 * 1024
 _PEERCRED_STRUCT = struct.Struct("3i")
@@ -147,7 +149,9 @@ class _UnixHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         if "operator_uid" in settings:
             grants = {settings["operator_uid"]: 6}
             if self.scope == "agent":
-                grants[settings["worker_uid"]] = 6
+                from heming.accounts import worker_uids
+
+                grants.update(dict.fromkeys(worker_uids(settings), 6))
             os.setxattr(
                 self.binding.host_path,
                 "system.posix_acl_access",
@@ -262,6 +266,22 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
             return "anonymous", False
 
         tokens = self.server.service.config.agent_tokens
+        managed = self.server.service.config.host_binding
+        if managed is not None and (
+            not tokens
+            or any(
+                len(self.headers.get_all(key, [])) > 1
+                for key in (
+                    "Authorization",
+                    "X-Heming-Run",
+                    "X-Heming-Agent",
+                    "X-Heming-Registration",
+                    "X-Heming-Generation",
+                    "X-Heming-Team",
+                )
+            )
+        ):
+            raise StateError(401, "unauthorized")
         if not tokens:
             return _uid_to_username(peer_uid), False
 
@@ -288,6 +308,34 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                 "inactive_binding",
                 "The worker configuration does not match the authenticated run and member",
             )
+        if managed is not None:
+            accounts = managed.get("worker_accounts", {})
+            if (
+                (
+                    accounts.get("mode") == "per-agent"
+                    and (
+                        peer_uid is None
+                        or accounts.get("members", {}).get(matched_agent, {}).get("uid")
+                        != peer_uid
+                    )
+                )
+                or "X-Heming-Team" in self.headers
+                or self.headers.get(
+                    "X-Heming-Registration", managed.get("registration")
+                )
+                != managed.get("registration")
+            ):
+                raise StateError(403, "inactive_binding")
+            active = self.server.service.store.document("guidance", "active")
+            if active is not None:
+                if active.get("phase") == "retired" or matched_agent not in active.get(
+                    "members", {}
+                ):
+                    raise StateError(403, "inactive_binding")
+                if "X-Heming-Generation" in self.headers and self.headers[
+                    "X-Heming-Generation"
+                ] != str(active["members"][matched_agent].get("generation")):
+                    raise StateError(403, "inactive_binding")
         return matched_agent, False
 
     def _dispatch(self, method: str) -> None:
@@ -325,6 +373,22 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             caller_id, from_admin = self._authenticate(path, peer_uid)
+            if segments[:2] == ["v1", "operations"]:
+                if from_admin or not service.config.agent_tokens or url.query:
+                    raise StateError(403, "forbidden")
+                action = {
+                    ("GET", "list"): "list",
+                    ("POST", "request"): "request",
+                    ("POST", "status"): "status",
+                    ("POST", "release"): "release",
+                }.get((method, segments[-1]))
+                if not action or len(segments) != 3:
+                    raise StateError(404, "not_found")
+                reply = service.operations.handle(
+                    caller_id, action, self._read_json_body(strict=True)
+                )
+                self._send_json(200, reply)
+                return
             if web:
                 if not from_admin and not service.config.agent_tokens:
                     raise StateError(403, "forbidden")
@@ -340,11 +404,19 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             # Check plugin-registered MgrRoutePlugin endpoints after core auth.
-            matched_plugin = match_route(service.plugin_routes, method, path)
+            routes = service.plugin_routes
+            if service.config.host_binding is not None and not from_admin:
+                routes = service._registry.for_member(caller_id).mgr_routes()
+            matched_plugin = match_route(routes, method, path)
             if matched_plugin is not None:
                 route, params = matched_plugin
                 route_body = self._read_json_body(strict=route.strict_json)
-                header_map = {k: v for k, v in self.headers.items()}
+                managed = service.config.host_binding is not None
+                if managed and not from_admin:
+                    if method != "GET":
+                        raise StateError(403, "operation_required")
+                    service.guidance.operation_window(caller_id)
+                header_map = {} if managed else {k: v for k, v in self.headers.items()}
                 context = RouteContext(
                     method=method,
                     path=path,
@@ -354,7 +426,7 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                     caller=caller_id,
                     headers=header_map,
                     body=route_body,
-                    service=service,
+                    service=None if managed else service,
                 )
                 try:
                     response = dispatch_route(route, context)
@@ -497,6 +569,9 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
         if resource == "status" and len(rest) == 1 and method == "GET":
             status = state.get_status()
             if from_admin:
+                status["unresolved_operations"] = (
+                    self.server.service.operations.unresolved()
+                )
                 status["state_store"] = self.server.service.store.status()
             return 200, status, None, False
 
@@ -667,6 +742,27 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                     from_admin=from_admin,
                     peer_pid=peer_pid,
                 )
+                worker_window = None
+                if (
+                    not from_admin
+                    and self.server.service.config.host_binding is not None
+                ):
+                    worker_window, cutoff = (
+                        self.server.service.guidance.operation_window(caller_id)
+                    )
+                    if (
+                        req.resources
+                        or req.resource_ids
+                        or any(name.startswith("host.") for name in (req.slots or {}))
+                    ):
+                        raise StateError(403, "operation_required")
+                    req = replace(
+                        req,
+                        ttl_s=min(
+                            req.ttl_s or cutoff - time.time(), cutoff - time.time()
+                        ),
+                        nonblock=True,
+                    )
                 retry_of = body.get("retry_of")
                 if retry_of is not None and not isinstance(retry_of, str):
                     raise StateError(400, "invalid_retry")
@@ -686,6 +782,20 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                 if req.stable_id and not req.nonblock and req.queue_timeout_s is None:
                     req = replace(req, queue_timeout_s=240.0)
                 code, resp = state.claim_lease(req, queue_deadline=deadline)
+                if worker_window is not None:
+                    try:
+                        if (
+                            worker_window
+                            != self.server.service.guidance.operation_window(caller_id)[
+                                0
+                            ]
+                        ):
+                            raise StateError(409, "authoring_closed")
+                    except (StateError, StorageError):
+                        state.cancel_lease(
+                            resp["lease_id"], caller_id=caller_id, from_admin=False
+                        )
+                        raise
                 granted_id = resp["lease_id"] if req.track_delivery else None
                 return code, resp, granted_id, False
 
@@ -829,7 +939,9 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
         resource_ids: list[str] | None = None
         if raw_rids is not None:
             if not isinstance(raw_rids, list):
-                raise StateError(400, "invalid_request", "'resource_ids' must be a list")
+                raise StateError(
+                    400, "invalid_request", "'resource_ids' must be a list"
+                )
             resource_ids = [str(item) for item in raw_rids]
 
         raw_slots = body.get("slots")
@@ -968,7 +1080,11 @@ class HemingMgrService:
         start_background_monitor: bool = True,
     ) -> None:
         self._run_dir = run_dir.resolve()
-        self._registry = registry or get_registry()
+        self._registry = (
+            selected(config.host_binding.get("task_runtime", {}), RUN_GROUPS)
+            if config.host_binding is not None
+            else registry or get_registry()
+        )
         self._connection_timeout_s = connection_timeout_s
         self._start_background_monitor = start_background_monitor
         self._started_at = utc_now_iso()
@@ -1028,6 +1144,9 @@ class HemingMgrService:
                 self._state,
                 self._run_dir,
                 registry=self._registry,
+            )
+            self.operations = Operations(
+                self.store, self.guidance, config.host_binding or {}
             )
             self.websearch = WebSearch(
                 config, self._run_dir, self.store, self.guidance.authorize_web
@@ -1161,8 +1280,10 @@ class HemingMgrService:
     def _start(self) -> None:
         settings = self.config.host_binding or {}
         if "operator_uid" in settings:
+            from heming.accounts import worker_uids
+
             prepare_operator_sockets(
-                self._layout, settings["operator_uid"], settings["worker_uid"]
+                self._layout, settings["operator_uid"], worker_uids(settings)
             )
         else:
             prepare_socket_directories(self._layout)

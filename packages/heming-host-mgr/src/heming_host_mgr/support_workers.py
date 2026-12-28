@@ -26,8 +26,8 @@ from .containers import (
     validate_container,
 )
 from .deployment import Deployment, attachment_generation, manager_inputs, save
-from .python_projects import project_mounts, snapshot
-from .support_access import WORKER_UID
+from .python_projects import project_mounts, snapshot, verify_account_projects
+from .support_access import WorkerCommand, as_member, native_path, worker_uid
 from .support_access import grant as grant_access
 from .support_inputs import (
     Blocked,
@@ -107,6 +107,8 @@ def verify_project_access(run: Callable[..., bytes], plan: Object) -> None:
         Verified host plan with the original project receipts.
     """
     bindings = PythonBindings.model_validate(plan["python_bindings"])
+    if isinstance(run, WorkerCommand):
+        bindings = bindings.for_member(run.aid)
     for key, project in bindings.projects.items():
         paths = [project.manifest, project.root / "pixi.lock", project.root / ".pixi"]
         if plan["python_evidence"][key]["layout"] == "dedicated":
@@ -119,7 +121,11 @@ def verify_project_access(run: Callable[..., bytes], plan: Object) -> None:
             "-ec",
             'test -r "$1" && test -x "$1" && ! test -w "$1" || exit 1; '
             'stat --format=%d:%i "$@"; shift; '
-            'for file do test -r "$file" && test -w "$file" || exit 1; done',
+            + (
+                'for file do test -r "$file" && ! test -w "$file" || exit 1; done'
+                if project.read_only
+                else 'for file do test -r "$file" && test -w "$file" || exit 1; done'
+            ),
             "verify-pixi-access",
             str(wheels),
             *map(str, paths),
@@ -165,6 +171,7 @@ def worker_plan(dep: Deployment, deadline: float, *, create: bool = True) -> Obj
     runtime = document(checked_path(dep.record["target"]))
     bindings = PythonBindings.model_validate(dep.record["python_bindings"])
     evidence = dep.record["python_evidence"]
+    verify_account_projects(bindings, dep.record["worker_accounts"])
     current = snapshot(bindings)
     require(
         all(
@@ -223,7 +230,12 @@ def worker_plan(dep: Deployment, deadline: float, *, create: bool = True) -> Obj
         *(Path(a.worker_dir) for a in dep.request.agents),
     ):
         _isolate(checked_path(path), private | project_paths)
-    if create:
+    isolated = dep.record["worker_accounts"]["mode"] == "per-agent"
+    if isolated:
+        from .account_files import member_paths
+
+        member_paths(dep, create=create)
+    elif create:
         for path in (state, registry, controls):
             checked_path(path).mkdir(mode=0o700, exist_ok=True)
             grant_access(path, uid, 5 if path == controls else 7, sticky=path == state)
@@ -232,7 +244,8 @@ def worker_plan(dep: Deployment, deadline: float, *, create: bool = True) -> Obj
 
         registration(dep, deadline, create=create)
     bind(state)
-    bind(registry)
+    if not isolated:
+        bind(registry)
     bind(controls, ro=True)
     if "instantiation" in runtime:
         prepared = checked_path(runtime["instantiation"])
@@ -243,8 +256,9 @@ def worker_plan(dep: Deployment, deadline: float, *, create: bool = True) -> Obj
             and inputs.is_dir(),
             "missing or foreign fleet preparation directories",
         )
-        bind(inputs, ro=True)
-        bind(prepared)
+        if not isolated:
+            bind(inputs, ro=True)
+            bind(prepared)
     for agent in dep.request.agents:
         workdir = Path(agent.worker_dir)
         bind(workdir)
@@ -270,8 +284,19 @@ def worker_plan(dep: Deployment, deadline: float, *, create: bool = True) -> Obj
             document(checked_path(control))["run_id"] == dep.request.run_id,
             "stale control view",
         )
+        uid = worker_uid(dep, agent.agent_id)
         if create:
             grant_access(control, uid, 4)
+        if isolated:
+            from heming.mgr.sockets import operator_acl
+
+            require(
+                control.stat().st_uid == os.geteuid()
+                and control.stat().st_nlink == 1
+                and os.getxattr(control, "system.posix_acl_access")
+                == operator_acl(6, {uid: 4, 20001: 4}),
+                "worker control permission drift",
+            )
         require(
             digest(checked_path(workdir / ".heming/heming-run-mgr.yaml"))
             == digest(manifest.agents[agent.agent_id].config_path),
@@ -321,10 +346,13 @@ def worker_plan(dep: Deployment, deadline: float, *, create: bool = True) -> Obj
                 p.installation.parent,
                 sorted(
                     worker_routes(
-                        name
-                        for name in p.service_names
-                        if p.request.services[name].mode == "provision"
-                        or p.request.services[name].installation_id is not None
+                        (
+                            name
+                            for name in p.service_names
+                            if p.request.services[name].mode == "provision"
+                            or p.request.services[name].installation_id is not None
+                        ),
+                        registry=p.providers,
                     )
                 ),
             )
@@ -366,7 +394,6 @@ def publish_chat(dep: Deployment, files: list[Object]) -> None:
 
     from .support_gateway import prepare_chat
 
-    uid = dep.record["worker_uid"]
     for agent in dep.request.agents:
         if not dep.request.chat_enabled(agent):
             continue
@@ -374,7 +401,8 @@ def publish_chat(dep: Deployment, files: list[Object]) -> None:
         source = checked_path(next(m["source"] for m in files if m["target"] == target))
         directory = checked_path(dep.run / "worker-runtime" / "cccc")
         directory.mkdir(mode=0o700, exist_ok=True)
-        grant_access(directory, uid, 5)
+        if dep.record["worker_accounts"]["mode"] == "shared":
+            grant_access(directory, worker_uid(dep, agent.agent_id), 5)
         require(
             not checked_path(target).exists()
             and any(
@@ -413,7 +441,9 @@ def _worker_snapshot(dep: Deployment, plan: Object) -> tuple[Object, Object]:
     generation = attachment_generation(dep.record)
     selected = document(checked_path(plan["plan"]))
     require(
-        record["registration"] == name
+        record["version"] == selected["version"] == "v2"
+        and record["roles"].keys() == selected["config"]["roles"].keys()
+        and record["registration"] == name
         and record["generation"] == generation
         and record.get("support") == plan.get("support")
         and record.get("support_peers", [])
@@ -442,8 +472,14 @@ def _worker(dep: Deployment, deadline: float, plan: Object) -> Object:
         deadline,
     )
     require(
-        ids.returncode == 0 and ids.stdout.decode().split() == [record["container_id"]],
-        "one verified run container required",
+        ids.returncode == 0
+        and set(ids.stdout.decode().split())
+        == {
+            v["container_id"]
+            for v in record["roles"].values()
+            if v.get("started_at") and not v.get("removed") and not v.get("stopped")
+        },
+        "unexpected registration inventory",
     )
     obj = _checked(
         _invoke(["docker", "inspect", record["container_id"]], deadline),
@@ -857,6 +893,17 @@ def inspect_workers(
         Worker runtime and native generation bindings.
     """
     require_coverage(dep.request)
+    from .containers import operate
+
+    deployment = operate(
+        "inspect",
+        checked_path(dep.record["container_receipt"]),
+        attachment_generation(dep.record),
+    )
+    require(
+        deployment["roles"]["agent"]["ready"] and not deployment.get("drained"),
+        "required consumer unavailable",
+    )
     plan = worker_plan(dep, deadline, create=False)
     obj = _worker(dep, deadline, plan)
     watch = _checked(
@@ -885,33 +932,18 @@ def inspect_workers(
     deadline = min(deadline, time.monotonic() + (watch["cutoff"] - time.time()))
     require(deadline > time.monotonic(), "worker cutoff elapsed")
 
-    def run(*args: str) -> bytes:
-        result = _invoke(
-            [
-                "docker",
-                "exec",
-                obj["Id"],
-                "heming-run-mgr",
-                "service",
-                "launch",
-                *(["--probe"] if watch["preflight"] else []),
-                "--",
-                *args,
-            ],
-            deadline,
-        )
-        require(result.returncode == 0, "worker command " + args[0])
-        return result.stdout
-
+    first = dep.request.agents[0].agent_id
+    dispatch = WorkerCommand(obj["Id"], first, deadline, watch["preflight"])
+    run = dispatch
     run(
         "sh",
         "-ec",
         'getent passwd "$(id -u)"; for cli in houmao-mgr uv pixi heming-run-mgr; do command -v "$cli"; done; ! command -v heming-support-mgr',
     )
     require(
-        run("id", "-u").strip() == str(WORKER_UID).encode()
+        run("id", "-u").strip() == str(worker_uid(dep, first)).encode()
         and run("printenv", "HOUMAO_GLOBAL_REGISTRY_DIR").decode().strip()
-        == plan["registry"],
+        == native_path(dep, first, "registry"),
         "worker principal or registry",
     )
     run(
@@ -936,7 +968,13 @@ def inspect_workers(
             str(origin.hostname),
             str(origin.port or {"https": 443, "http": 80, "ssh": 22}[origin.scheme]),
         )
-    verify_project_access(run, plan)
+    for actor in dep.request.agents:
+        member_run = as_member(run, actor.agent_id)
+        verify_project_access(member_run, plan)
+        if dep.record["worker_accounts"]["mode"] == "per-agent":
+            from .account_files import check_member_access
+
+            check_member_access(dep, actor.agent_id, member_run)
     versions = _manager_probe(dep, run)
     for mount in plan["mounts"]:
         if mount["read_only"] and Path(mount["source"]).is_file():
@@ -960,7 +998,7 @@ def inspect_workers(
 
     bound = (
         _bound(dep, deadline, startup=True)
-        if launched is not None
+        if launched is not None and recovery is None
         else _bound(dep, deadline)
     )
     roster = {a.agent_id for a in dep.request.agents}
@@ -983,6 +1021,7 @@ def inspect_workers(
         agent: Agent,
     ) -> tuple[Object, list[str], Object, Object, str, str]:
         aid = agent.agent_id
+        run = as_member(dispatch, aid)
         row = document(checked_path(dep.run / "launch-receipts" / f"{aid}.json"))
         require(
             row["agent_id"] == aid
@@ -1099,6 +1138,7 @@ def inspect_workers(
     def contact_for(agent: Agent) -> tuple[Object, Object, str, list[Object]]:
         observation = inspect_agent(agent)
         aid = agent.agent_id
+        run = as_member(dispatch, aid)
         row, native, mailboxes, grant_doc, generation, session = observation
         mailbox = _mail(
             dep,
@@ -1140,8 +1180,8 @@ def inspect_workers(
                     == channel_bindings(contact["channels"]),
                     "operator contact drift",
                 )
-                _replace(file, contact, worker_uid=dep.record["worker_uid"])
-            grant_access(file, dep.record["worker_uid"], 4)
+                _replace(file, contact, worker_uid=worker_uid(dep, aid))
+            grant_access(file, worker_uid(dep, aid), 4)
         require(
             document(file) == contact and json.loads(run("cat", str(file))) == contact,
             "operator contact drift",
@@ -1187,7 +1227,7 @@ def inspect_workers(
         file = checked_path(dep.run / "worker-control" / f"peers-{aid}.json")
         if attach and not file.exists():
             save(file, peers)
-            grant_access(file, dep.record["worker_uid"], 4)
+            grant_access(file, worker_uid(dep, aid), 4)
         elif attach and launched is not None and document(file) != peers:
             from .support_control import _replace
 
@@ -1200,7 +1240,7 @@ def inspect_workers(
                 ),
                 "peer address drift",
             )
-            _replace(file, peers, worker_uid=dep.record["worker_uid"])
+            _replace(file, peers, worker_uid=worker_uid(dep, aid))
         require(document(file) == peers, "different published peers")
     from .support_guidance import inspect_discovery
 
@@ -1448,6 +1488,8 @@ def check_notification_path(
                 "heming-run-mgr",
                 "service",
                 "launch",
+                "--member",
+                aid,
                 "--",
                 *args,
             ],

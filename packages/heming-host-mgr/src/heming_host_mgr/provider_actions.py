@@ -49,7 +49,7 @@ def _remote() -> None:
         request["generation"],
         request["revision"],
         frozenset(request["services"]),
-    )
+    ).verified_remote()
     if request["payload"] is not None:
         result = deliver(request["action"], request["payload"], paths)
     else:
@@ -154,7 +154,10 @@ def _export_allowed(filename: str, part: Deployment) -> bool:
         return service in part.service_names
     return any(
         name not in BUILTIN_SUPPORT_SERVICES
-        and resolve_service_plugin(name, part.request.services[name].kind) is not None
+        and resolve_service_plugin(
+            name, part.request.services[name].kind, registry=part.providers
+        )
+        is not None
         for name in part.service_names
     )
 

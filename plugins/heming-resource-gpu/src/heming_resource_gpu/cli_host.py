@@ -222,32 +222,23 @@ def build_host_gpu_group() -> click.Group:
         simulate_gpus: int | None,
     ) -> None:
         """Run the persistent host physical GPU resource authority."""
-        from .host.authority import Authority
-        from .host.authority import reservation_helper as external
-        from .host.gpu_policy import GpuPolicyError, load_gpu_policy
-        from .host.server import HostServer
+        from .host.gpu_policy import GpuPolicyError
+        from .host.provider import ProviderConfig
         from .host.workaround_policy import WorkaroundPolicyError
 
         if bool(reservation_helper) == exclusive_host:
             raise click.UsageError("Select exactly one allocation authority")
         try:
-            settings = load_gpu_policy(gpu_policy)
-            authority = Authority(
-                state_dir,
-                gpu_policy=settings,
-                provider=FakeGPUProvider(simulate_gpus)
-                if simulate_gpus is not None
-                else None,
-                reservation=external(reservation_helper)
+            ProviderConfig(
+                exclusive_host=exclusive_host,
+                reservation_helper=str(reservation_helper)
                 if reservation_helper
                 else None,
-                reservation_id=str(reservation_helper or "exclusive")
-                if simulate_gpus is None
-                else f"simulation-{simulate_gpus}",
                 helper_image=helper_image,
-                workarounds=workarounds,
-            )
-            HostServer(authority).serve()
+                gpu_policy=str(gpu_policy) if gpu_policy else None,
+                workarounds=str(workarounds) if workarounds else None,
+                simulate_gpus=simulate_gpus,
+            ).open(state_dir).serve()
         except (GpuPolicyError, WorkaroundPolicyError) as exc:
             raise click.ClickException(f"Invalid host policy field {exc}") from None
         except (OSError, ValueError, RuntimeError):

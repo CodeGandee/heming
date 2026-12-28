@@ -121,9 +121,39 @@ def _verify_manager(dep: Deployment, deadline: float) -> None:
     cfg = _manager_config(manifest)
     agent = dep.manager_socket("agent")
     routes: list[tuple[Path, str]] = [
-        (dep.manager_socket("admin"), admin_token(dep.run)),
-        *((agent, token) for token in cfg.agent_tokens.values()),
+        (dep.manager_socket("admin"), admin_token(dep.run))
     ]
+    members = dep.record.get("worker_accounts", {}).get("members", {})
+    if members:
+        from .support_workers import _worker, worker_plan
+
+        visible = _worker(dep, deadline, worker_plan(dep, deadline, create=False))
+        require(members.keys() == cfg.agent_tokens.keys(), "worker coverage")
+        for member in members.values():
+            result = _checked(
+                _invoke(
+                    [
+                        "docker",
+                        "exec",
+                        "--user",
+                        f"{member['uid']}:{member['gid']}",
+                        visible["Id"],
+                        "/usr/local/bin/heming-run-mgr",
+                        "--config",
+                        member["cwd"] + "/.heming/heming-run-mgr.yaml",
+                        "status",
+                        "--json",
+                    ],
+                    deadline,
+                ),
+                "member access denied",
+            )
+            require(
+                result.get("run_id") == cfg.run_id and "state_store" not in result,
+                "manager worker scope",
+            )
+    else:
+        routes.extend((agent, token) for token in cfg.agent_tokens.values())
     for route, token in routes:
         status = uds_request(
             route,
@@ -359,9 +389,10 @@ class _ProviderUnavailable(Blocked):
         self.services = services
 
 
-def _failed_providers(request: Request, reply: Receipt) -> set[str]:
+def _failed_providers(dep: Deployment, reply: Receipt) -> set[str]:
+    request = dep.request
     failures: set[str] = set()
-    pg_dependents = postgres_dependent_services()
+    pg_dependents = postgres_dependent_services(dep.providers)
     for error in reply.errors:
         if error.service and error.service in request.services:
             failures.add(error.service)
@@ -393,7 +424,7 @@ def _cli(dep: Deployment, deadline: float, verb: str) -> Receipt:
     _scope(reply, dep.request)
     if result.returncode or reply.outcome != "ok" or reply.pending or reply.errors:
         raise _ProviderUnavailable(
-            f"{verb} incomplete, see {path}", _failed_providers(dep.request, reply)
+            f"{verb} incomplete, see {path}", _failed_providers(dep, reply)
         )
 
     problems: dict[str, str] = {}
@@ -537,7 +568,7 @@ def worker_files(dep: Deployment, export: Object) -> list[Object]:
     }
     has_plugins = any(
         name not in BUILTIN_SUPPORT_SERVICES
-        and resolve_service_plugin(name, svc.kind) is not None
+        and resolve_service_plugin(name, svc.kind, registry=dep.providers) is not None
         for name, svc in dep.request.services.items()
     )
     mounts = []

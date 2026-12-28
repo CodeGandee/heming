@@ -10,6 +10,7 @@ from pathlib import Path
 
 import click
 
+from heming.accounts import worker_uids
 from heming.commands import AccessDenied, ManagerGroup
 
 CONFIG = Path("/opt/heming/config/capabilities.json")
@@ -59,10 +60,14 @@ def access() -> tuple[str, frozenset[str]]:
             raise ValueError
         features = frozenset(raw_caps)
         role = {
-            data["worker_uid"]: "worker",
+            **dict.fromkeys(worker_uids(data), "worker"),
             data["service_uid"]: "service",
             0: "init",
         }[os.geteuid()]
+        if role == "worker" and "member_capabilities" in data:
+            for aid, account in data["worker_accounts"]["members"].items():
+                if account["uid"] == os.geteuid():
+                    features = features.intersection(data["member_capabilities"][aid])
         return role, features
     except (ValueError, KeyError, TypeError, OSError):
         raise AccessDenied("Invalid run access policy") from None
@@ -89,6 +94,12 @@ class RunCommands(ManagerGroup):
 
     def _allowed(self, name: str) -> bool:
         role, features = access()
+        if name == "watchdog":
+            return role == "service" or (
+                self.name == "heming-run-mgr"
+                and role == "standalone"
+                and name in self.commands
+            )
         if self.name == "service":
             if name == "websearch-environment":
                 return role == "init" and "websearch" in features
@@ -123,6 +134,11 @@ class RunCommands(ManagerGroup):
     def _local(self) -> dict[str, tuple[str, str]]:
         if self.name == "heming-run-mgr":
             return {
+                **(
+                    {"watchdog": ("watchdog", "control")}
+                    if access()[0] == "service"
+                    else {}
+                ),
                 "git": ("worker", "git"),
                 "chat": ("worker", "chat_group"),
             }
@@ -139,6 +155,7 @@ class RunCommands(ManagerGroup):
             }
         if self.name == "service":
             return {
+                "watchdog": ("watchdog", "serve"),
                 "launch": ("init", "launch"),
                 "websearch-environment": ("init", "websearch_environment"),
             }

@@ -334,7 +334,9 @@ def _workflow(data: Row, roster: set[str], registration: str | None) -> None:
         _require(
             _ID.fullmatch(team_id)
             and isinstance(team, dict)
-            and {"definition", "roles"} <= team.keys() <= {"definition", "roles", "charter"}
+            and {"definition", "roles"}
+            <= team.keys()
+            <= {"definition", "roles", "charter"}
             and _text(team["definition"])
             and isinstance(team["roles"], dict)
             and team["roles"]
@@ -395,7 +397,9 @@ def _validate(
         _require(data.get("control_files") is True)
     if private.intersection(data) or registration is not None:
         keys.update(private | python_fields)
-    _require(keys <= data.keys() <= keys | {"control_files", "provider"} | python_fields)
+    _require(
+        keys <= data.keys() <= keys | {"control_files", "provider"} | python_fields
+    )
     _require(
         type(data["version"]) is int
         and data["version"] == 2
@@ -442,10 +446,10 @@ def _validate(
             and isinstance(member, dict)
             and member.get("generation") is None
         ):
-            _validate_member(member, "prepared", registry)
+            _validate_member(member, "prepared", registry.for_member(aid))
             _require(not member["channels"] and not member.get("peer_routes"))
         else:
-            _validate_member(member, data["phase"], registry)
+            _validate_member(member, data["phase"], registry.for_member(aid))
             if data["phase"] == "attached":
                 attached.add(aid)
     _require(data["phase"] != "attached" or attached)
@@ -537,6 +541,8 @@ class Guidance:
         self.registry = registry or get_registry()
         self.settings = state.config.host_binding or {}
         self.supervision = supervision
+        if supervision is None and self.settings.get("supervision_file"):
+            self.supervision = self._supervision_file
         self.search_status: Callable[[], dict[str, str | None]] = dict
         self.search_available: Callable[[], bool] = lambda: False
         self.root = Path(self.settings.get("control_root", run_dir))
@@ -840,7 +846,9 @@ class Guidance:
                 or data.get("native_ids", {}).get(aid) != native_id
             ):
                 raise StateError(403, "inactive_binding")
-            bindings = PythonBindings.model_validate(data["python_bindings"])
+            bindings = PythonBindings.model_validate(
+                data["python_bindings"]
+            ).for_member(aid)
             prior = self._selection(bindings, aid)
             if method == "PUT":
                 try:
@@ -934,6 +942,38 @@ class Guidance:
         if self.state.lifecycle == "paused":
             return "hold"
         return str(control["desired"])
+
+    def _supervision_file(self) -> Row:
+        try:
+            path = Path(self.settings["supervision_file"])
+            data = json.loads(path.read_bytes())
+            if (
+                path.resolve() == path
+                and data["registration"] == self.settings["registration"]
+                and data["generation"] == self.settings["generation"]
+                and 0 <= self.clock() - data["observed_at"] < 5
+            ):
+                return dict(data)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return {"healthy": False}
+
+    def operation_member(self, aid: str) -> str:
+        """Require a verified, attached worker for operations and receipt access."""
+        with self._lock:
+            if aid not in self.state.config.agent_tokens:
+                raise StateError(403, "inactive_binding")
+            return str(self.authorize_web(aid, False))
+
+    def operation_window(self, aid: str) -> tuple[str, float]:
+        """Require active authoring and reject the preflight-only window."""
+        with self._lock:
+            self.operation_member(aid)
+            data = self._read()
+            if not data or self._discovery_phase(data, aid) != "active":
+                raise StateError(409, "authoring_closed")
+            window, _, deadline = self.authorize_worker(aid)
+            return window, deadline
 
     def authorize_worker(self, aid: str) -> tuple[str, int, float]:
         """Resolve a worker authorization window from the verified binding."""
@@ -1108,7 +1148,7 @@ class Guidance:
                     "unknown_topic",
                     "List available topics with heming-run-mgr agent how",
                 )
-            plugin_topics = self.registry.facility_topics()
+            plugin_topics = self.registry.for_member(aid).facility_topics()
             if body and topic not in plugin_topics:
                 raise StateError(400, "invalid_observations")
             route_state = self.store.documents("route_status").get("active", {})
@@ -1155,7 +1195,7 @@ class Guidance:
                     affected.update({"cccc", "jmap", "filesystem"})
             before = self._discovery_phase(data, aid)
             bindings = (
-                PythonBindings.model_validate(data["python_bindings"])
+                PythonBindings.model_validate(data["python_bindings"]).for_member(aid)
                 if "python_bindings" in data and topic not in ("topics", "research")
                 else None
             )
@@ -1219,7 +1259,7 @@ class Guidance:
                     route_state.get("digest") != data["binding_digest"]
                     or "observer" not in route_state["unavailable"]
                 ),
-                registry=self.registry,
+                registry=self.registry.for_member(aid),
             )
             if topic == "task":
                 record = self.members.read(aid, revision)

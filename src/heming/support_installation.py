@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from heming.plugins import get_registry
+from heming.plugins import PluginRegistry, get_registry
 
 ENV_PREFIX = "HEMING_"
 EXTENSIONS = ("observer",)
@@ -87,7 +87,9 @@ def installation_alias(installation_id: str) -> str:
     return "heming-" + hashlib.sha256(installation_id.encode()).hexdigest()[:24]
 
 
-def worker_routes(services: Iterable[str]) -> set[str]:
+def worker_routes(
+    services: Iterable[str], *, registry: PluginRegistry | None = None
+) -> set[str]:
     """Select the proxy routes of one explicitly selected local installation.
 
     Parameters
@@ -96,11 +98,13 @@ def worker_routes(services: Iterable[str]) -> set[str]:
         Services assigned to this installation. Existing Git repositories use
         the generic Git adapter against the installation's Forgejo listener.
         PostgreSQL traffic uses private paths outside the worker proxy.
+    registry
+        Provider selection for a managed deployment.
     """
     selected = set(services)
     if "git" in selected:
         selected.add("forgejo")
-    allowed = set(SERVICES) | set(get_registry().worker_route_services())
+    allowed = set(SERVICES) | set((registry or get_registry()).worker_route_services())
     return selected.intersection(allowed)
 
 

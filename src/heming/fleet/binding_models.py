@@ -419,6 +419,8 @@ class ServiceConfig(_Resource):
     registration: Identifier | None = None
     workspace_root: TargetPath | None = None
     task_ref: Literal["inputs/fleet-spec.yaml#/task"] | None = None
+    task_runtime: dict[str, Any] = Field(default_factory=dict)
+    task_revision: str | None = None
     task_binding: dict[str, Any] = Field(default_factory=dict)
     operator: _Operator | None = None
     state_store: _Postgres | _SQLite | None = None

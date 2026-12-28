@@ -95,7 +95,7 @@ During authoring, `heming-fleet-mgr` separates portable definitions from deploym
 
 ## Security & Trust Boundaries
 
-The current deployment separates the host operator, trusted run services and workers. All agents in the [base image](../../dockers/heming-agent-base/README.md) share the unprivileged `heming-worker` account. This separates workers from trusted services but gives agents sharing a UID no OS-level privacy from each other.
+The current deployment separates the host operator, trusted run services and workers. By default, agents in the [base image](../../dockers/heming-agent-base/README.md) share the unprivileged `heming-worker` account. This separates workers from trusted services but gives agents sharing a UID no OS-level privacy from each other.
 
 ```text
 +---------------------------------------------------------------------------+
@@ -136,7 +136,7 @@ The current deployment separates the host operator, trusted run services and wor
 
 ### Per-agent Linux accounts
 
-**Design requirement, implementation pending.** Heming must support a distinct unprivileged Linux account for each agent instance within one run container. Linux ownership and permissions form the primary local boundary. Authentication, organizational policy and service authorization build on that boundary. Runs that choose a shared account retain the limitations above.
+Use the protected [worker account selection](../../dockers/heming-agent-base/README.md#selecting-private-identities) to give each agent a distinct unprivileged Linux account within one run container. Linux ownership and permissions form the primary local boundary. Authentication, organizational policy and service authorization build on that boundary. Runs that choose a shared account retain the limitations above.
 
 When a deployment selects per-agent accounts, the following rules apply.
 
@@ -147,11 +147,13 @@ When a deployment selects per-agent accounts, the following rules apply.
 
 ### The organization facade
 
-**Design requirement, implementation pending.** The trusted `heming-run-mgr` service acts as the organization's administrator. For a critical operation, an agent sends a request using its own credentials on `agent.sock`. The facade verifies the caller, applies organizational policy and decides whether to deny the request, act within its authority or refer the request to the responsible authority. The external operator retains container control.
+The trusted `heming-run-mgr` service acts as the organization's administrator. For a critical operation, an agent sends a request using its own credentials on `agent.sock`. The facade verifies the caller, applies organizational policy and decides whether to deny the request, act within its authority or refer the request to the responsible authority. The external operator retains container control.
 
 In both account models, Linux permissions keep privileged resources, credentials and `admin.sock` out of worker access. For a critical operation, workers must have no independent way to exercise the same privilege. Ordinary direct calls to providers remain available under their own grants.
 
 If the worker account can perform an action directly, compliance with an organizational instruction to refrain from it is voluntary. Express the rule in the agent's prompt or context. For example, a worker can be asked to wait for review before editing a writable file. Publishing that edit to a directory writable only by the facade requires a separate request and decision.
+
+Membership, the operation contract, scope and live supervision determine authorization in code. The facade records intent through the manager SQL store before sending a scoped request to a task service or host provider. Each authority owns its result. A timeout leaves an unresolved receipt until lookup by the same key establishes the outcome. Check `unresolved_operations` on the private manager status before retirement. A public board read uses a direct grant, publication needs a mediated grant, and a reminder to wait for approval before editing a writable file remains voluntary.
 
 ## Core Module Dependency Map
 

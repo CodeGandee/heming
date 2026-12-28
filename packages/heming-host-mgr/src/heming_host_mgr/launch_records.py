@@ -195,7 +195,14 @@ class LaunchRecord(BaseModel):
 
     @classmethod
     def load(
-        cls, folder: Path, start: Startup, aid: str, profile: str, worker_dir: str
+        cls,
+        folder: Path,
+        start: Startup,
+        aid: str,
+        profile: str,
+        worker_dir: str,
+        *,
+        project: str | None = None,
     ) -> Self:
         """Validate the worker's intent and any prior acceptance before replay.
 
@@ -215,7 +222,7 @@ class LaunchRecord(BaseModel):
         """
         expected = cls(
             scope=start.scope,
-            project=str(folder.parent / "instantiation/houmao"),
+            project=project or str(folder.parent / "instantiation/houmao"),
             agent_id=aid,
             profile=profile,
             worker_dir=worker_dir,

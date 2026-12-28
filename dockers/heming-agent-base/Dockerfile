@@ -83,7 +83,7 @@ RUN groupadd --gid 20002 heming-worker && groupadd --gid 20001 heming-service \
     && install -d -m 0750 -o 20001 -g 20002 /run/worker \
     && install -d -m 0755 /opt/heming/config \
     && setpriv --reuid=20002 --regid=20002 --clear-groups env HOME=/home/heming-worker python3 -I /opt/heming/houmao_tool.py verify "$HOUMAO_VERSION" >/opt/heming/houmao.json \
-    && python3 -I /opt/heming/inventory.py accounts \
+    && python3 -I /opt/heming/inventory.py accounts >/opt/heming/accounts.json \
     && /opt/uv-tools/heming-run-mgr/bin/python -I /opt/heming/inventory.py inventory >/opt/heming/inventory.json \
     && setpriv --reuid=20001 --regid=20001 --init-groups /opt/uv-tools/heming-run-mgr/bin/python -I /opt/heming/inventory.py service \
     && setpriv --reuid=20002 --regid=20002 --clear-groups python3 -I /opt/heming/inventory.py worker

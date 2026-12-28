@@ -16,7 +16,13 @@ from heming.personas import (
     render_peer_directory,
     render_persona,
 )
-from heming.plugins import PluginError, get_registry
+from heming.plugins import (
+    PluginError,
+    TaskBindingContext,
+    TaskMember,
+    get_registry,
+    task_runtime,
+)
 from heming.python_env import PythonBindings, run_project_root
 from heming.service_bindings import ServiceBindings
 from heming.worker_guidance import GATEWAY_PROMPT
@@ -26,7 +32,15 @@ from .binding_models import (
     Bindings,
     Resources,
 )
-from .common import inventory, publish, read_yaml, render, yaml_bytes
+from .common import (
+    _public_arguments,
+    canonical_revision,
+    inventory,
+    publish,
+    read_yaml,
+    render,
+    yaml_bytes,
+)
 from .guidance_binding import (
     BoundGuidance,
     binding_reference,
@@ -101,7 +115,9 @@ def _merge_persona_override(base_doc: Row | None, override: Row) -> Row:
         return copy.deepcopy(override)
     merged = copy.deepcopy(base_doc)
     target = merged["persona"] if isinstance(merged.get("persona"), dict) else merged
-    patch = override["persona"] if isinstance(override.get("persona"), dict) else override
+    patch = (
+        override["persona"] if isinstance(override.get("persona"), dict) else override
+    )
     for key, value in patch.items():
         if isinstance(value, dict) and isinstance(target.get(key), dict):
             target[key] = {**target[key], **value}
@@ -110,7 +126,9 @@ def _merge_persona_override(base_doc: Row | None, override: Row) -> Row:
     return merged
 
 
-def _roster(source: Path, fleet: Row, args: Bindings) -> tuple[Rows, Row, dict[str, str]]:
+def _roster(
+    source: Path, fleet: Row, args: Bindings
+) -> tuple[Rows, Row, dict[str, str]]:
     _check_subset(set(args.instances), set(fleet["teams"]), "instances")
     teams: Rows = {}
     agents: Rows = {}
@@ -192,9 +210,7 @@ def _roster(source: Path, fleet: Row, args: Bindings) -> tuple[Rows, Row, dict[s
     return agents, {"teams": teams, "handoffs": routes}, role_personas
 
 
-def _resolve_communication(
-    fleet: Row, teams_doc: Row, agents: Rows
-) -> Row:
+def _resolve_communication(fleet: Row, teams_doc: Row, agents: Rows) -> Row:
     """Resolve fleet communication topology, channel groups, and peer reachability."""
     comm = fleet.get("communication") or {}
     topology = comm.get("topology", "open-fleet")
@@ -216,9 +232,7 @@ def _resolve_communication(
         matched: set[str] = set()
         sel_teams = set(selector.get("teams", []))
         sel_classes = set(selector.get("classes", []))
-        sel_roles = {
-            (ep["team"], ep["role"]) for ep in selector.get("roles", [])
-        }
+        sel_roles = {(ep["team"], ep["role"]) for ep in selector.get("roles", [])}
         for aid, row in agents.items():
             team_def = teams[row["team"]]["definition"]
             if (
@@ -244,8 +258,7 @@ def _resolve_communication(
         for left, right in (cross_team.get("allowed_pairs") or [])
     }
     liaisons = {
-        (ep["team"], ep["role"])
-        for ep in (cross_team.get("liaison_roles") or [])
+        (ep["team"], ep["role"]) for ep in (cross_team.get("liaison_roles") or [])
     }
 
     reachable: dict[str, list[str]] = {}
@@ -598,22 +611,70 @@ def _service(
         }
 
     registry = get_registry()
-    task_kind = fleet["task"].get("kind", "general")
-    try:
-        task_plugin = registry.require_task(task_kind)
-    except PluginError as exc:
-        raise ValueError(f"fleet-spec.yaml task.kind: {exc}") from None
-    bound_task = task_plugin.bind_task(
-        fleet["task"].get("spec", {}),
-        bindings=args.model_dump(mode="json", exclude_unset=True),
-    )
-    if bound_task:
-        config["task_binding"] = bound_task
-
     if args.run_policy.extensions:
         validated_ext = registry.validate_policy_extensions(args.run_policy.extensions)
         config["run_policy"] = {"extensions": validated_ext}
     return config
+
+
+def _task_declaration(
+    fleet: Row, config: Row, agents: Rows, bindings: ServiceBindings, arguments: Row
+) -> Row:
+    task = fleet["task"]
+    try:
+        plugin = get_registry().require_task(task.get("kind", "general"))
+    except PluginError as exc:
+        raise ValueError(f"fleet-spec.yaml task.kind: {exc}") from None
+    policy = config.get("run_policy", {}).get("extensions", {})
+    if set(policy) - {plugin.policy_section}:
+        raise ValueError("run_policy extension does not belong to the selected task")
+    views = {}
+    for name, selection in bindings.services.items():
+        provider = bindings.provider(name)
+        view = (
+            config["extra_services"][name]
+            if name in config.get("extra_services", {})
+            else config[name]
+        )
+        views[name] = {
+            "view": view,
+            "kind": provider.kind,
+            "endpoint": bindings.effective_endpoint(name)
+            if provider.endpoint
+            else None,
+            "assignment": selection.model_dump(mode="json", exclude_none=True),
+        }
+    context = TaskBindingContext(
+        task=task,
+        registration=config["registration"],
+        policy=policy,
+        services=views,
+        members={
+            aid: TaskMember(team=row["team"], role=row["role"], class_id=row["class"])
+            for aid, row in sorted(agents.items())
+        },
+    )
+    runtime = task_runtime(plugin, context).model_dump(mode="json")
+    bound = plugin.bind_task(
+        copy.deepcopy(task.get("spec", {})), bindings=copy.deepcopy(arguments)
+    )
+    if _public_arguments(bound) != bound:
+        raise ValueError("task_binding must contain only public data")
+    return {
+        "task_binding": bound,
+        "task_runtime": runtime,
+        "task_revision": canonical_revision(
+            {
+                "context": context.model_dump(mode="json"),
+                "binding": bound,
+                "runtime": runtime,
+                "providers": {
+                    name: bindings.provider(name).model_dump(mode="json")
+                    for name in views
+                },
+            }
+        ),
+    }
 
 
 def _launch(args: Bindings, run: Path, config: Row, agents: Rows) -> Row:
@@ -916,7 +977,9 @@ def _verify_config(
     for service in bindings.services:
         if service in ("git", "chat", "email", "model_observer"):
             if not config.get(service):
-                raise ValueError(f"config.yaml: missing {service} for services.{service}")
+                raise ValueError(
+                    f"config.yaml: missing {service} for services.{service}"
+                )
             if (
                 service in ("chat", "email", "git")
                 and config[service]["provider"] != bindings.provider(service).kind
@@ -1005,7 +1068,9 @@ def _verify_config(
             ports.add(port)
 
 
-def _validate(source: Path, fleet: Row, docs: Rows) -> None:
+def _validate(
+    source: Path, fleet: Row, docs: Rows, arguments: Row, *, initialize: bool = False
+) -> None:
     for key, data in docs.items():
         BINDING_SCHEMAS[key].model_validate(data)
     config = docs["config"]
@@ -1013,6 +1078,13 @@ def _validate(source: Path, fleet: Row, docs: Rows) -> None:
     _verify_membership(source, fleet, docs)
     bindings = ServiceBindings.from_documents(docs["resources"], config)
     _verify_config(config, docs["launch"], agents, fleet, bindings)
+    declaration = _task_declaration(fleet, config, agents, bindings, arguments)
+    if initialize:
+        config.update(declaration)
+    elif any(config.get(key) != value for key, value in declaration.items()):
+        raise ValueError(
+            "task binding, runtime grants or revision differ from verified inputs"
+        )
     resources = Resources.model_validate(docs["resources"])
     classes = _classes(source, agents)
     if config["python_environment"] not in resources.python_environments:
@@ -1043,9 +1115,34 @@ def _validate(source: Path, fleet: Row, docs: Rows) -> None:
     python.check_run(config["run_id"], Path(config["workspace_root"]))
 
 
-def _public_run(root: Path) -> tuple[Row, Rows, str | None]:
+def native_revision(root: Path) -> str:
+    """Pin public run inputs independently of mutable native preparation records."""
+    contents = {}
+    for name in (*_FILES.values(), "instructions"):
+        path = root / name
+        if path.resolve() != path.absolute():
+            raise ValueError("redirected native binding")
+        contents[name] = (
+            inventory(path)
+            if name == "instructions"
+            else sha256(path.read_bytes()).hexdigest()
+        )
+    return canonical_revision(
+        {
+            "documents": contents,
+            "inputs": inventory(root.parent / "inputs", frozen=True),
+        }
+    )
+
+
+def _public_run(root: Path, *, pin: str | None = None) -> tuple[Row, Rows, str | None]:
     source = root.parent / "inputs"
-    fleet = verify_snapshot(source, public_only=True)
+    if pin is None:
+        fleet = verify_snapshot(source, public_only=True)
+    else:
+        if native_revision(root) != pin:
+            raise ValueError("changed native preparation inputs")
+        fleet = read_yaml(source / "fleet-spec.yaml")
     manifest = root / "provenance/manifest.yaml"
     if manifest.resolve() != manifest.absolute() or not manifest.is_file():
         raise ValueError("missing or redirected binding provenance")
@@ -1060,7 +1157,8 @@ def _public_run(root: Path) -> tuple[Row, Rows, str | None]:
         if path.resolve() != path.absolute() or not path.is_file():
             raise ValueError(f"missing or redirected {relative}")
         docs[key] = read_yaml(path)
-    _validate(source, fleet, docs)
+    if pin is None:
+        _validate(source, fleet, docs, record["arguments"])
     reference = binding_reference(fleet, record)
     for aid in docs["agents"]["agents"]:
         for name in ("AGENTS.md", "reminder.md"):
@@ -1116,7 +1214,9 @@ def verified_run(root: Path, *, public_only: bool = False) -> tuple[Row, Rows]:
         the agents mapping indexed by instance.
     """
     if public_only:
-        fleet, docs, _ = _public_run(root)
+        from heming.plugins.selection import native_pin
+
+        fleet, docs, _ = _public_run(root, pin=native_pin())
     else:
         fleet, docs, _guidance = verified_binding(root)
     return fleet, docs
@@ -1172,7 +1272,13 @@ def bind(
     classes = _classes(source, agents)
     catalog = frozen_catalog(source)
     resources, selections, selected_personas = _select(
-        source, args, agents, classes, role_personas, set(catalog.guides), fleet["fleet_id"]
+        source,
+        args,
+        agents,
+        classes,
+        role_personas,
+        set(catalog.guides),
+        fleet["fleet_id"],
     )
     for row in agents.values():
         if "extra" in classes[row["class"]]:
@@ -1187,7 +1293,7 @@ def bind(
         "resources": resources,
         "launch": _launch(args, run, config, agents),
     }
-    _validate(source, fleet, docs)
+    _validate(source, fleet, docs, _public_arguments(arguments), initialize=True)
     prepared = prepare_guidance(fleet, config, agents, catalog, selections)
     files = {_FILES[key]: yaml_bytes(value) for key, value in docs.items()}
     files.update(

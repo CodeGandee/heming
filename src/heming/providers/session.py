@@ -21,6 +21,15 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .chat_admin import Gateway
 
+from heming.plugins import (
+    EP_CLI_SUPPORT,
+    EP_PROVIDERS,
+    ExtensionRef,
+    PluginError,
+    PluginRegistry,
+    managed_registry,
+    using_registry,
+)
 from heming.support import (
     REFERENCE_BRANCH,
     TEST_ACCOUNT,
@@ -30,6 +39,7 @@ from heming.support import (
     Receipt,
     Request,
     Resource,
+    revision_for,
 )
 from heming.support_installation import ENV_PREFIX, REGISTRATIONS
 
@@ -155,15 +165,18 @@ class Paths:
     generation: int = 1
     revision: str = ""
     service_names: frozenset[str] | None = None
+    registry: PluginRegistry | None = None
 
     @classmethod
-    def selected(cls, registration: str) -> Paths:
+    def selected(cls, registration: str, *, cli: bool = False) -> Paths:
         """Check the immutable operator-staged namespace before opening its journal.
 
         Parameters
         ----------
         registration
             Explicit opaque registration ID, never a host path.
+        cli
+            Enable support commands only in the scoped manager invocation.
 
         Returns
         -------
@@ -174,11 +187,38 @@ class Paths:
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", registration),
             "invalid_registration",
         )
-        root = REGISTRATIONS / registration
+        return cls._registered(
+            REGISTRATIONS / registration,
+            registration,
+            os.environ[f"{ENV_PREFIX}INSTALLATION_ID"],
+            cli=cli,
+        )
+
+    def verified_remote(self) -> Paths:
+        """Match a URL-only registration to the host's protected invocation.
+
+        Returns
+        -------
+        Paths
+            Validated paths and the provider inventory for this executor.
+        """
+        return self._registered(self.data, self.registration_id, None, expected=self)
+
+    @classmethod
+    def _registered(
+        cls,
+        root: Path,
+        registration: str,
+        installation: str | None,
+        *,
+        cli: bool = False,
+        expected: Paths | None = None,
+    ) -> Paths:
         request = root / "config/support-request.json"
         for path in (
             root,
             root / "registration.json",
+            root / "config",
             request,
             root / "env-mgr",
             root / "exports",
@@ -188,21 +228,68 @@ class Paths:
                 path.resolve() == path and path.stat().st_mode & 0o077 == 0,
                 "registration_permissions",
             )
-        mark = json.loads((root / "registration.json").read_bytes())
-        selection = Request.model_validate_json(request.read_bytes())
+        marker = root / "registration.json"
+        for path in (marker, request):
+            require(
+                path.is_file()
+                and path.stat().st_nlink == 1
+                and path.stat().st_uid == root.stat().st_uid,
+                "registration_permissions",
+            )
+        mark = json.loads(marker.read_bytes())
+        raw = json.loads(request.read_bytes())
         require(
             mark["schema_version"] == 1
-            and mark["registration_id"] == registration == selection.registration_id
-            and mark["installation_id"] == os.environ[f"{ENV_PREFIX}INSTALLATION_ID"]
-            and mark["fleet_id"] == selection.fleet_id
-            and mark["run_id"] == selection.run_id
-            and mark["revision"] == selection.revision
+            and mark["registration_id"] == registration == raw["registration_id"]
+            and mark["installation_id"] == installation
+            and mark["fleet_id"] == raw["fleet_id"]
+            and mark["run_id"] == raw["run_id"]
+            and mark["revision"] == raw["revision"] == revision_for(raw)
             and type(mark["generation"]) is int
             and mark["generation"] > 0,
             "registration_identity",
         )
-        selected = frozenset(mark.get("services", selection.services))
-        require(selected and selected <= selection.services.keys(), "service_selection")
+        selected = frozenset(mark.get("services", raw["services"]))
+        require(selected and selected <= raw["services"].keys(), "service_selection")
+        if expected is not None:
+            require(
+                mark["generation"] == expected.generation
+                and mark["revision"] == expected.revision
+                and mark["run_dir"] == str(expected.run_dir)
+                and selected == expected.service_names
+                and request == expected.request,
+                "registration_identity",
+            )
+        refs = [
+            ExtensionRef.model_validate(item) for item in mark.get("extensions", [])
+        ]
+        kinds = {raw["services"][key].get("kind") for key in selected}
+        require(
+            all(
+                not ref.members
+                and (
+                    (ref.group == EP_CLI_SUPPORT and installation is not None)
+                    or (ref.group == EP_PROVIDERS and ref.name in kinds)
+                )
+                for ref in refs
+            ),
+            "registration_extensions",
+        )
+        try:
+            registry = managed_registry(
+                refs, groups=[EP_PROVIDERS, EP_CLI_SUPPORT] if cli else [EP_PROVIDERS]
+            )
+        except PluginError:
+            raise Blocked("registration_extensions") from None
+        with using_registry(registry):
+            selection = Request.model_validate(raw)
+        require(
+            all(
+                kind is None or registry.get_service_provider(kind) is not None
+                for kind in kinds
+            ),
+            "registration_extensions",
+        )
         for service in selected:
             provider = selection.services[service]
             # The installation CA is created by the supervisor at first startup.
@@ -236,6 +323,7 @@ class Paths:
             mark["generation"],
             mark["revision"],
             selected,
+            registry,
         )
 
     @property
@@ -627,9 +715,7 @@ class Session:
         list of PeerDescriptor
             Active peer descriptors excluding withdrawn members.
         """
-        return self.request.peer_directory_for(
-            agent, channel, exclude=self.withdrawn()
-        )
+        return self.request.peer_directory_for(agent, channel, exclude=self.withdrawn())
 
     def credential(self, key: str, create: bool = False) -> Path:
         """Resolve a private credential storage slot.

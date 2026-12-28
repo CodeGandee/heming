@@ -27,7 +27,9 @@ def _is_deployment(path: Path) -> bool:
     return path.parent.name == "runs" and path.parent.parent.parent.name == "fleets"
 
 
-def run_project_root(space: Path, fleet_id: str, run_id: str) -> Path:
+def run_project_root(
+    space: Path, fleet_id: str, run_id: str, member: str | None = None
+) -> Path:
     """Return the dedicated worker project directory without consulting the host.
 
     Parameters
@@ -36,13 +38,21 @@ def run_project_root(space: Path, fleet_id: str, run_id: str) -> Path:
         Absolute target Heming space.
     fleet_id, run_id
         Validated identifiers of the owner.
+    member
+        Optional private prefix selected by the host.
 
     Returns
     -------
     Path
         Directory beside this run's agent workspaces.
     """
-    return space / "workspaces" / fleet_id / run_id / "pixi"
+    return (
+        space
+        / "workspaces"
+        / fleet_id
+        / run_id
+        / ("pixi" if member is None else "pixi-" + member)
+    )
 
 
 class PythonProject(_Record):
@@ -60,6 +70,8 @@ class PythonProject(_Record):
 
     scope: Literal["per-run", "cross-fleet", "per-fleet"]
     manifest: Path
+    member: Identifier | None = Field(default=None, exclude_if=lambda v: v is None)
+    read_only: bool = Field(default=False, exclude_if=lambda v: not v)
     fleet_id: Identifier | None = None
     # Preserve the existing wire format of shared projects and their receipts.
     run_id: Identifier | None = Field(
@@ -93,11 +105,15 @@ class PythonProject(_Record):
                     "per-run projects require fleet_id, run_id and template"
                 )
             if len(self.root.parents) < 4 or self.root != run_project_root(
-                self.root.parents[3], self.fleet_id, self.run_id
+                self.root.parents[3], self.fleet_id, self.run_id, self.member
             ):
                 raise ValueError("foreign run workspace as Python project")
             return self
-        if self.run_id is not None or self.template is not None:
+        if (
+            self.member is not None
+            or self.run_id is not None
+            or self.template is not None
+        ):
             raise ValueError("shared projects cannot specify run_id or template")
         if (self.scope == "per-fleet") != (self.fleet_id is not None):
             raise ValueError(
@@ -138,7 +154,19 @@ class PythonBindings(_Record):
 
     @model_validator(mode="after")
     def _validate_projects(self) -> Self:
-        if sum(p.scope == "per-run" for p in self.projects.values()) > 1:
+        private = {k: p.member for k, p in self.projects.items() if p.member}
+        if private and (
+            len(set(private.values())) != len(private)
+            or any(p.member is None and not p.read_only for p in self.projects.values())
+        ):
+            raise ValueError("shared writable projects alongside private workers")
+        if (
+            sum(
+                p.scope == "per-run" and p.member is None
+                for p in self.projects.values()
+            )
+            > 1
+        ):
             raise ValueError("only one run-owned Python project can be selected")
         if len({p.root for p in self.projects.values()}) != len(self.projects):
             raise ValueError("duplicate Python project root")
@@ -154,6 +182,21 @@ class PythonBindings(_Record):
     def selection(self, aid: str) -> PythonPair:
         """Return the prepared selection restored by reset."""
         return self.overrides.get(aid, self.default)
+
+    def for_member(self, aid: str) -> Self:
+        """Limit mutable project discovery and selection to one bound worker."""
+        projects = {k: p for k, p in self.projects.items() if p.member in (None, aid)}
+        choice = self.selection(aid)
+        if choice.project not in projects:
+            raise ValueError("foreign private project selection")
+        if len(projects) == len(self.projects):
+            return self
+        return type(self)(
+            fleet_id=self.fleet_id,
+            projects=projects,
+            default=choice,
+            overrides={aid: choice},
+        )
 
     def check_run(
         self, run_id: str, workspace: Path | None, deployment: Path | None = None
@@ -185,7 +228,8 @@ class PythonBindings(_Record):
                 space = deployment.parents[3]
                 if (
                     deployment != space / "fleets" / self.fleet_id / "runs" / run_id
-                    or project.root != run_project_root(space, self.fleet_id, run_id)
+                    or project.root
+                    != run_project_root(space, self.fleet_id, run_id, project.member)
                 ):
                     raise ValueError("foreign Python project deployment")
             elif workspace is None:
@@ -208,6 +252,8 @@ def _resolve(
     aliases = TypeAdapter(dict[Identifier, PythonPair]).validate_python(
         resources.get("python_environments")
     )
+    if any(p.member or p.read_only for p in projects.values()):
+        raise ValueError("account-specific Python paths must come from the host")
     if any(v.project not in projects for v in aliases.values()):
         raise ValueError("unknown Python project in environment declaration")
     if not isinstance(default, str) or default not in aliases:

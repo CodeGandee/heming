@@ -225,6 +225,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "release-gate",
         help="validate release.json and checklist.json using stable CHECK_REGISTRY IDs",
     )
+    gate_cmd.add_argument(
+        "--plan", type=Path, help="Protected v2 role plan for the managed run."
+    )
     gate_cmd.add_argument("--assessment", type=Path, required=True)
     gate_cmd.add_argument("--run-id", required=True)
     gate_cmd.add_argument("--container-id", required=True)
@@ -426,6 +429,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "release-gate":
             roster = [item.strip() for item in args.roster.split(",") if item.strip()]
+            from heming.plugins.selection import selected
+
+            from .containers import Registration, parse_contract
+
+            registry = selected({})
+            if args.plan:
+                reg = parse_contract(
+                    Registration, json.loads(args.plan.read_bytes())["config"]
+                )
+                if reg.run_id != args.run_id:
+                    raise ValueError("foreign release gate plan")
+                registry = selected(reg.task_runtime.model_dump(mode="json"))
             report = validate_release_assessment_dir(
                 args.assessment,
                 expected_run_id=args.run_id,
@@ -433,6 +448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_container_started_at=args.container_started_at,
                 expected_roster=roster,
                 guides_dir=args.guides_dir,
+                registry=registry,
             )
             _emit_json(report.to_dict())
             return 0 if report.passed else 1

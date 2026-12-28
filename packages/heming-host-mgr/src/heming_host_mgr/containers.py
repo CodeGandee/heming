@@ -8,16 +8,26 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
 import click
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from heming.commands import PublicError
 from heming.mgr.web_proxy import HANDOFF_BYTES, PROXY_ENV, PROXY_VALUE_BYTES
+from heming.plugins.tasks import TaskRuntimeSpec
 from heming.support_installation import ENV_PREFIX
 
+from .role_plan import (
+    STATE_PATH,
+    TASK_PATH,
+    Bind,
+    Role,
+    RolePlan,
+    check_roles,
+    role_directory,
+)
 from .websearch_state import WEBSEARCH_TARGET, WebsearchBinding, verify_state
 
 type Document = dict[str, Any]
@@ -31,16 +41,33 @@ class Registration(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    version: Literal["v1"]
+    version: Literal["v2"]
     fleet_id: Identifier
     run_id: Identifier
     worker_uid: int = Field(gt=0)
     service_uid: int = Field(gt=0)
     network: Identifier
     support_digest: str
-    image: str
+    roles: dict[Role, RolePlan]
     exchange: str
-    mounts: dict[str, tuple[str, bool] | list[Any]]
+    task_runtime: TaskRuntimeSpec
+    task_revision: str = Field(min_length=1)
+    worker_accounts: Document
+
+    @model_validator(mode="after")
+    def _validate(self) -> Self:
+        check_roles(
+            self.roles, self.task_runtime, self.worker_uid, self.worker_accounts
+        )
+        if self.roles["agent"].uid != self.service_uid:
+            raise ValueError("wrong service uid")
+        return self
+
+    @property
+    def mounts(self) -> dict[str, Bind]:
+        """Return only the agent role's mounts for the private launch handoff."""
+        return self.roles["agent"].mounts
+
     websearch_binding: WebsearchBinding | None = None
     python_projects: dict[str, str] = Field(default_factory=dict)
     extensions: dict[str, Any] = Field(default_factory=dict)
@@ -141,10 +168,14 @@ def inspect_container(container_id: str) -> Document | None:
     return rows[0]
 
 
-def run_tmpfs(reg: Registration) -> dict[str, str]:
+def run_tmpfs(reg: Registration, role: str = "agent") -> dict[str, str]:
     """Return the read-only container's standard writable tmpfs mounts."""
-    del reg
-    return {"/tmp": "rw,nosuid,nodev"}
+    mounts = {"/tmp": "rw,nosuid,nodev"}
+    if role == "agent":
+        mounts["/run/heming-init"] = (
+            f"rw,nosuid,nodev,mode=0710,uid=0,gid={reg.service_uid}"
+        )
+    return mounts
 
 
 def check_proxy_isolation(config: Document) -> None:
@@ -171,6 +202,8 @@ def validate_container(
     reg: Registration,
     name: str,
     generation: int,
+    *,
+    role: str = "agent",
 ) -> None:
     """Verify container labels, hardening flags, mounts, and proxy isolation.
 
@@ -185,11 +218,12 @@ def validate_container(
     generation : int
         Expected positive generation number.
     """
+    plan = reg.roles[role]
     cfg = obj["Config"]
     host = obj["HostConfig"]
     labels = cfg.get("Labels") or {}
     if (
-        labels.get("heming.role") != "run"
+        labels.get("heming.role") != role
         or labels.get("heming.registration") != name
         or labels.get("heming.generation") != str(generation)
         or labels.get("heming.run") != reg.run_id
@@ -199,11 +233,45 @@ def validate_container(
     if (
         not host.get("ReadonlyRootfs")
         or host.get("Privileged")
-        or "no-new-privileges" not in (host.get("SecurityOpt") or [])
+        or set(host.get("SecurityOpt") or [])
+        not in ({"no-new-privileges"}, {"no-new-privileges=true"})
+        or cfg.get("Image") != plan.image
+        or (plan.image.startswith("sha256:") and obj["Image"] != plan.image)
+        or (role != "agent" and cfg.get("User") != f"{plan.uid}:{plan.uid}")
+        or (role == "agent" and cfg.get("User", "") not in ("", "0", "root", "0:0"))
+        or host.get("Memory") != plan.memory_mb * 1024 * 1024
+        or host.get("NanoCpus") != plan.cpus * 10**9
+        or host.get("PidsLimit") != plan.pids
+        or host.get("Tmpfs") != run_tmpfs(reg, role)
+        or set(host.get("CapDrop") or []) != {"ALL"}
+        or set(host.get("CapAdd") or [])
+        != (set(CAPABILITIES) if role == "agent" else set())
+        or any(
+            host.get(k)
+            for k in (
+                "DeviceRequests",
+                "Devices",
+                "PortBindings",
+                "Binds",
+                "VolumesFrom",
+                "GroupAdd",
+                "Links",
+                "PublishAllPorts",
+            )
+        )
+        or any(
+            host.get(k) not in (None, "", "private")
+            for k in ("PidMode", "IpcMode", "UTSMode")
+        )
+        or host.get("NetworkMode") != reg.network
+        or any(
+            m["Type"] != "bind" or m.get("Propagation", "rprivate") != "rprivate"
+            for m in obj.get("Mounts", [])
+        )
     ):
         raise ValueError("container hardening mismatch")
     check_proxy_isolation(cfg)
-    expected_mounts = {dest: _mount_pair(spec) for dest, spec in reg.mounts.items()}
+    expected_mounts = {dest: _mount_pair(spec) for dest, spec in plan.mounts.items()}
     actual_mounts = {
         m["Destination"]: (m["Source"], not m["RW"])
         for m in obj.get("Mounts", [])
@@ -237,6 +305,7 @@ def create_args(
     registration: str,
     generation: int,
     *,
+    role: str = "agent",
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Build one read-only isolated run container creation argument vector.
@@ -250,36 +319,69 @@ def create_args(
     generation : int
         Positive container generation number.
     extra_args : list of str or None, optional
-        Optional extra Docker flags supplied by an authorized resource plugin.
+        Rejected. Host resource access uses a scoped service attachment.
 
     Returns
     -------
     list of str
-        Argument list beginning with ``"create"`` and ending with ``reg.image``.
+        Argument list beginning with ``"create"`` and ending with the pinned role image.
     """
+    if extra_args:
+        raise ValueError("unapproved Docker arguments")
+    plan = reg.roles[role]
+    if role == "agent":
+        from .support_inputs import digest
+
+        for dest, expected in plan.account_files.items():
+            file = Path(plan.mounts[dest][0])
+            info = file.stat()
+            if (
+                info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or info.st_mode & 0o022
+                or digest(file) != expected
+            ):
+                raise ValueError("changed account inventory")
+    if plan.state_identity is not None:
+        state = Path(plan.mounts[STATE_PATH if role != "agent" else "/run/heming"][0])
+        role_directory(state, plan.uid, 7, create=False)
+        info = state.stat()
+        if plan.state_identity != [info.st_dev, info.st_ino]:
+            raise ValueError("changed task store")
+    if TASK_PATH in plan.mounts:
+        role_directory(Path(plan.mounts[TASK_PATH][0]), plan.uid, 5, create=False)
     argv = [
         "create",
+        "--network-alias",
+        "heming-" + role,
+        "--cpus",
+        str(plan.cpus),
+        "--memory",
+        str(plan.memory_mb) + "m",
+        "--pids-limit",
+        str(plan.pids),
         "--network",
         reg.network,
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--read-only",
     ]
-    for directory, options in run_tmpfs(reg).items():
+    for directory, options in run_tmpfs(reg, role).items():
         argv.extend(["--tmpfs", f"{directory}:{options}"])
-    for cap in CAPABILITIES:
-        argv.extend(["--cap-add", cap])
+    if role == "agent":
+        for cap in CAPABILITIES:
+            argv.extend(["--cap-add", cap])
+    else:
+        argv.extend(["--user", f"{plan.uid}:{plan.uid}"])
     for key, value in {
         "registration": registration,
         "generation": str(generation),
-        "role": "run",
+        "role": role,
         "run": reg.run_id,
         "fleet": reg.fleet_id,
     }.items():
         argv.extend(["--label", f"heming.{key}={value}"])
-    if extra_args:
-        argv.extend(extra_args)
-    for dest, spec in reg.mounts.items():
+    for dest, spec in plan.mounts.items():
         src, ro = _mount_pair(spec)
         path = Path(src)
         if (
@@ -308,7 +410,7 @@ def create_args(
         argv.extend(
             ["--mount", f"type=bind,src={src},dst={dest}" + (",readonly" if ro else "")]
         )
-    return [*argv, reg.image]
+    return [*argv, plan.image]
 
 
 def verified(record: Document, generation: int) -> Document:
@@ -320,7 +422,8 @@ def verified(record: Document, generation: int) -> Document:
         raise ValueError("absent container")
     labels = obj["Config"]["Labels"]
     if (
-        labels.get("heming.role") != "run"
+        obj["Id"] != record["container_id"]
+        or labels.get("heming.role") != record["role"]
         or labels.get("heming.registration") != record["registration"]
         or labels.get("heming.generation") != str(generation)
     ):
@@ -339,6 +442,11 @@ def save(path: Path, data: Document) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     tmp.replace(path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _attachment(reg: Registration, name: str, generation: int) -> bool:
@@ -475,6 +583,7 @@ def operate(
     *,
     plan: Path | None = None,
     support: str | None = None,
+    role: str | None = None,
 ) -> Document:
     """Execute an external container lifecycle operation with a generation-bound receipt.
 
@@ -489,6 +598,8 @@ def operate(
         Positive integer target generation.
     plan : Path or None, optional
         Staged run plan JSON path (required for ``create`` and ``replace``).
+    role : str or None, optional
+        Explicit role. Required for destructive multi-role operations.
     support : str or None, optional
         Optional assertion matching the sole support peer pinned by ``plan``.
 
@@ -497,123 +608,29 @@ def operate(
     dict of str to Any
         Updated container receipt.
     """
-    from .support_peers import RunNetwork
+    from heming.host_resources import ResourceError
 
-    record = json.loads(path.read_bytes()) if path.exists() else {}
-    if action in ("create", "replace"):
-        if not plan:
-            raise ValueError("plan required")
-        spec = read_object(plan.read_bytes())
-        original_digest = fingerprint(spec)
-        name = spec["registration"]
-        reg = parse_contract(Registration, spec["config"])
-        network = RunNetwork(docker, spec)
-        pinned = network.peers[0].container_id if len(network.peers) == 1 else None
-        if support is not None and support != pinned:
-            raise ValueError("support ID disagrees with the operator plan")
-        argv = create_args(reg, name, generation)
-        if action == "replace":
-            previous = verified(record, generation - 1)
-            if (
-                previous["State"]["Running"]
-                or record["registration"] != name
-                or record["support_peers"] != spec.get("support_peers", [])
-                or record["plan_digest"] != original_digest
-            ):
-                raise ValueError("stop previous generation before replacement")
-            network.network_id = record["network_id"]
-            network.verify(previous)
-            handoff = _attachment(reg, name, generation)
-            docker("rm", record["container_id"])
-            network.verify()
-        elif record and not record.get("removed"):
-            raise ValueError("existing run")
-        else:
-            network.connect()
-            handoff = _attachment(reg, name, generation)
-        container_id = docker(*argv)
-        record = {
-            "registration": name,
-            "generation": generation,
-            "container_id": container_id,
-            "support": pinned,
-            "support_peers": spec.get("support_peers", []),
-            "network": reg.network,
-            "network_id": network.network_id,
-            "replace": action == "replace",
-            "plan_digest": original_digest,
-            "websearch_proxy_handoff": handoff,
-            "websearch_proxy_delivered": False,
-            "started_at": None,
-        }
-        save(path, record)
-        validate_container(verified(record, generation), reg, name, generation)
-    elif (
-        action == "remove"
-        and record.get("removed")
-        and record.get("generation") == generation
-    ):
-        if not record.get("network_removed"):
-            RunNetwork(docker, record).disconnect()
-            record["network_removed"] = True
-            save(path, record)
-        return record
-    else:
-        obj = verified(record, generation)
-        if action == "start":
-            network = RunNetwork(docker, record)
-            network.verify(obj)
-            check_proxy_isolation(obj["Config"])
-            envelope = _websearch_input(record)
-            if not obj["State"]["Running"]:
-                if record.get("started_at"):
-                    raise ValueError("replace a stopped generation")
-                docker("start", record["container_id"])
-                obj = verified(record, generation)
-            if not obj["State"]["Running"]:
-                raise ValueError("failed to start run")
-            network.verify(obj)
-            record["started_at"] = obj["State"]["StartedAt"]
-            save(path, record)
-            if envelope is not None:
-                _deliver_websearch(record, envelope)
-                record["websearch_proxy_delivered"] = True
-                save(path, record)
-        elif action == "inspect":
-            RunNetwork(docker, record).verify(obj)
-            return {**record, "running": obj["State"]["Running"]}
-        elif action in ("kill", "stop"):
-            if not record.get("started_at"):
-                raise ValueError("missing start identity")
-            if obj["State"]["Running"]:
-                docker(action, record["container_id"])
-            if verified(record, generation)["State"]["Running"]:
-                raise ValueError("unconfirmed stop")
-        elif action == "remove":
-            if obj["State"]["Running"]:
-                raise ValueError("stop before removal")
-            network = RunNetwork(docker, record)
-            network.verify(obj)
-            docker("rm", record["container_id"])
-            record["removed"] = True
-            save(path, record)
-            network.disconnect()
-            record["network_removed"] = True
-            save(path, record)
-        else:
-            raise ValueError("unsupported deployment operation")
-    return record
+    from .role_lifecycle import operate as perform
+
+    try:
+        return perform(action, path, generation, plan=plan, support=support, role=role)
+    except ResourceError as exc:
+        raise ValueError("unverified resource attachment") from exc
 
 
 @click.group()
 def container() -> None:
-    """Perform explicit, independent operator actions on one run container generation."""
+    """Inspect or reconcile one v2 registration and its container generations."""
 
 
 def _register(action: str) -> None:
     @container.command(action)
     @click.option("--receipt", type=click.Path(path_type=Path), required=True)
     @click.option("--generation", type=click.IntRange(min=1), required=True)
+    @click.option(
+        "--role",
+        help="Target one declared role. Required for destructive multi-role actions.",
+    )
     @click.option("--plan", type=click.Path(path_type=Path))
     @click.option(
         "--support",
@@ -635,7 +652,19 @@ def _register(action: str) -> None:
             raise click.ClickException(
                 "Deployment failed. Check the plan, target generation and runtime."
             ) from None
-        result = {k: v for k, v in data.items() if k != "support_peers"}
+        result = {
+            k: v
+            for k, v in data.items()
+            if k not in {"support_peers", "credentials", "history", "plan", "roles"}
+        }
+        result["roles"] = {
+            key: {
+                k: v
+                for k, v in state.items()
+                if k not in {"mounts", "entrypoint", "effect_id"}
+            }
+            for key, state in data["roles"].items()
+        }
         result["support_peers"] = [
             {k: v for k, v in peer.items() if k != "root"}
             for peer in data.get("support_peers", [])

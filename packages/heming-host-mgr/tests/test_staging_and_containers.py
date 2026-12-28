@@ -157,36 +157,45 @@ def test_containers_create_args_pure_cpu_hardening_and_validation(
         d.mkdir(mode=0o700)
 
     reg = Registration(
-        version="v1",
+        version="v2",
         fleet_id="debate-fleet",
         run_id="run-01",
         worker_uid=20002,
         service_uid=20001,
         network="heming-reg-01",
         support_digest=fingerprint([]),
-        image="heming-agent:test@sha256:" + "b" * 64,
         exchange=str(exch_dir),
-        mounts={
-            "/opt/heming/config": (str(cfg_dir), True),
-            "/run/heming/exchange": (str(exch_dir), False),
-            str(work_dir): (str(work_dir), False),
+        task_revision="test",
+        worker_accounts={"mode": "shared", "members": {}},
+        task_runtime={},
+        roles={
+            "agent": {
+                "uid": 20001,
+                "image": "heming-agent:test@sha256:" + "b" * 64,
+                "mounts": {
+                    "/opt/heming/config": (str(cfg_dir), True),
+                    "/run/heming/exchange": (str(exch_dir), False),
+                    str(work_dir): (str(work_dir), False),
+                },
+            }
         },
     )
     argv = create_args(reg, "reg-01", 1)
     assert argv[0] == "create"
-    assert argv[-1] == reg.image
+    assert argv[-1] == reg.roles["agent"].image
     assert "--read-only" in argv
     assert "--cap-drop=ALL" in argv
     assert "--security-opt=no-new-privileges" in argv
     assert "heming.registration=reg-01" in argv
     assert "heming.generation=1" in argv
-    assert "heming.role=run" in argv
+    assert "heming.role=agent" in argv
     assert all("NVIDIA" not in tok and "--gpus" not in tok for tok in argv)
 
     fake_inspect = {
         "Config": {
+            "Image": reg.roles["agent"].image,
             "Labels": {
-                "heming.role": "run",
+                "heming.role": "agent",
                 "heming.registration": "reg-01",
                 "heming.generation": "1",
                 "heming.run": "run-01",
@@ -198,6 +207,16 @@ def test_containers_create_args_pure_cpu_hardening_and_validation(
             "ReadonlyRootfs": True,
             "Privileged": False,
             "SecurityOpt": ["no-new-privileges"],
+            "CapAdd": ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "KILL"],
+            "CapDrop": ["ALL"],
+            "Memory": 8192 * 1024 * 1024,
+            "NanoCpus": 4 * 10**9,
+            "PidsLimit": 4096,
+            "Tmpfs": {
+                "/tmp": "rw,nosuid,nodev",
+                "/run/heming-init": "rw,nosuid,nodev,mode=0710,uid=0,gid=20001",
+            },
+            "NetworkMode": reg.network,
         },
         "Mounts": [
             {

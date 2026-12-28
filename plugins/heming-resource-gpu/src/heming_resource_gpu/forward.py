@@ -108,7 +108,11 @@ class Forwarder:
         self.store = store
         self.state = state
         self.host = HostClient(
-            Path(settings["socket"]), settings["registration"], settings["generation"]
+            Path(settings["socket"]),
+            settings["registration"],
+            settings["generation"],
+            role=settings.get("role", "agent"),
+            purpose=settings.get("purpose"),
         )
         self.supervision = Path(settings["supervision_file"])
         self.lock = threading.RLock()
@@ -153,7 +157,12 @@ class Forwarder:
     def amend_window(self, wire: Document) -> Document:
         """Send a revision already journaled by the run deadline coordinator."""
         return HostClient(
-            self.host.path, self.host.registration, self.host.generation, timeout=8
+            self.host.path,
+            self.host.registration,
+            self.host.generation,
+            timeout=8,
+            role=self.host.role,
+            purpose=self.host.purpose,
         ).call("resource.amend_window", **wire)
 
     def _rpc(self, op: str, req_id: str, params: Document) -> Document:
@@ -398,6 +407,8 @@ class Forwarder:
                 authorized_until=until,
             )
             params = {"peer": peer, **asdict(claim)}
+            # Only the host may derive an attachment from the observed peer.
+            params.pop("worker_scope", None)
             old = self.store.documents("host_operations").get(key)
             if old:
                 if (

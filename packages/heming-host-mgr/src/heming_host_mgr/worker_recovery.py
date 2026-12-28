@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from heming.lifecycle import Readiness, Session, Startup
+from heming.lifecycle import DeploymentScope, Readiness, Session, Startup
 from heming.support import Agent
 
 from . import startup, support_control
@@ -21,6 +21,7 @@ from .launch_records import (
     RecoveryRecord,
     failure,
 )
+from .support_access import native_path
 from .support_guidance import _manager
 from .support_inputs import (
     Blocked,
@@ -93,14 +94,20 @@ def _plan(
     folder = dep.run / "launch-receipts"
     aid = actor.agent_id
     material = dep.record["instructions"]["workers"][aid]
+    launch = start
+    if "original_scope" in wave:
+        launch = start.model_copy(
+            update={"scope": DeploymentScope.model_validate(wave["original_scope"])}
+        )
     for peer in dep.request.agents:
         key = peer.agent_id
         record = LaunchRecord.load(
             folder,
-            start,
+            launch,
             key,
             dep.record["instructions"]["workers"][key]["profile"],
             peer.worker_dir,
+            project=native_path(dep, key, "project"),
         )
         require(
             record.accepted(folder)
@@ -191,7 +198,7 @@ def _plan(
             "--print-json",
             "project",
             "--project-dir",
-            str(dep.run / "instantiation/houmao"),
+            native_path(dep, aid, "project"),
         ]
         profile = startup._command(
             [*project, "profile", "get", "--name", material["profile"]],
@@ -271,7 +278,7 @@ def _execute(
             "--print-json",
             "project",
             "--project-dir",
-            str(dep.run / "instantiation/houmao"),
+            native_path(dep, aid, "project"),
         ]
         command = [
             *project,
@@ -542,3 +549,170 @@ def recover(dep: Deployment, args: argparse.Namespace) -> Object:
             return result
     except LaunchError as exc:
         raise Blocked(f"worker {exc.detail.operation} {exc.detail.reason}") from None
+
+
+def _held_scope(wave: Object, previous: Startup, new: Startup) -> Object:
+    """Advance only the live owner of a held, unchanged logical cohort."""
+    old = previous.scope
+    current = new.scope
+    require(
+        wave["scope"] == old.model_dump()
+        and wave["held"]
+        and wave["opened"]
+        and not wave["closed"]
+        and wave["target"]["container_id"] == old.container_id
+        and wave["target"]["started_at"] == old.container_started_at
+        and current.generation == old.generation + 1
+        and old.container_id != current.container_id
+        and current.model_copy(
+            update={
+                "generation": old.generation,
+                "container_id": old.container_id,
+                "container_started_at": old.container_started_at,
+            }
+        )
+        == old
+        and new.model_copy(update={"scope": old}) == previous,
+        "unverified agent role continuity",
+    )
+    target = {
+        **wave["target"],
+        "container_id": current.container_id,
+        "started_at": current.container_started_at,
+        "labels": {
+            **wave["target"]["labels"],
+            "heming.generation": str(current.generation),
+        },
+    }
+    return {
+        **wave,
+        "target": target,
+        "generation": current.generation,
+        "scope": current.model_dump(),
+        "original_scope": wave.get("original_scope", old.model_dump()),
+    }
+
+
+def reattach(dep: Deployment, args: argparse.Namespace) -> Object:
+    """Verify an agent-role replacement under the existing hold and deadline.
+
+    Parameters
+    ----------
+    dep
+        Locked deployment with its new verified container generation.
+    args
+        Controller owner and bounded inspection timeout.
+    """
+    from .containers import save as persist
+    from .support_workers import _worker, worker_plan
+
+    live = startup._scope(dep)
+    path = checked_path(dep.root / f"agent-reattach-{live.generation}.json")
+    controller = checked_path(dep.root / "controller.json")
+    wave = document(controller)
+    require(
+        not (dep.root / "worker-recovery.json").exists()
+        and wave["owner"] == args.owner,
+        "conflicting recovery",
+    )
+    if path.exists():
+        evidence = document(path)
+        require(evidence["target"] == live.model_dump(), "foreign replacement receipt")
+        if wave["scope"] == live.model_dump():
+            require(
+                wave["held"] and evidence["phase"] == "verified",
+                "conflicting reattachment",
+            )
+            return {"generation": live.generation, "held": True}
+    else:
+        evidence = {
+            "target": live.model_dump(),
+            "startup": document(checked_path(dep.root / "startup.json")),
+            "wave": wave,
+            "phase": "pending",
+            "attempts": {},
+        }
+    require(wave == evidence["wave"], "changed original wave")
+    original = Startup.model_validate(evidence["startup"])
+    start = original.model_copy(update={"scope": live})
+    updated = _held_scope(wave, original, start)
+    cutoff = _check_window(dep, start, updated)
+    deadline = time.monotonic() + min(args.timeout, cutoff - time.time())
+    plan = worker_plan(dep, deadline, create=False)
+    _worker(dep, deadline, plan)
+    persist(path, evidence)
+    sessions = {}
+    for actor in dep.request.agents:
+        aid = actor.agent_id
+        if aid not in wave["native_bindings"]:
+            continue
+        with member_control(dep, aid, deadline):
+            if aid not in evidence["attempts"]:
+                cli = [
+                    *startup._prefix(dep, start, actor, probe=False),
+                    "houmao-mgr",
+                    "--print-json",
+                    "agents",
+                    "single",
+                    "--agent-id",
+                    aid,
+                ]
+                options = argparse.Namespace(
+                    attempt_id=f"attach-{live.generation}-{aid}",
+                    refresh=False,
+                    new_chat=False,
+                    rebuild=False,
+                )
+                intent, context = _plan(
+                    dep, start, actor, updated, options, cli, cutoff, deadline
+                )
+                evidence["attempts"][aid] = intent.model_dump()
+                persist(path, evidence)
+                require(
+                    _execute(dep, start, actor, intent, context, cli, deadline),
+                    "worker reattachment rejected",
+                )
+            # A lost response is reconciled by observing the original home, never
+            # by automatically issuing another start or restart.
+            sessions[aid] = startup._observe(
+                dep, start, actor, deadline, probe=False, recovering=True
+            )
+    require(_check_window(dep, start, updated) == cutoff, "changed cutoff")
+    observed = inspect_workers(
+        dep, deadline, attach=True, launched=sessions, recovery=updated
+    )
+    prior = Readiness.model_validate(
+        document(checked_path(dep.root / "readiness.json"))
+    )
+    require(prior.scope in (original.scope, live), "foreign readiness")
+    updated.update(
+        native_bindings=observed["native_bindings"], guidance=observed["guidance"]
+    )
+    ready = prior.model_copy(
+        update={
+            "scope": live,
+            "observed_at": time.time(),
+            "binding_digest": observed["guidance"]["binding_digest"],
+            "sessions": {
+                aid: Session(**{k: row[k] for k in Session.model_fields})
+                for aid, row in observed["native_bindings"].items()
+            },
+        }
+    )
+    ready.check(start)
+    require(
+        startup._snapshot(dep, ready) == ready
+        and _check_window(dep, start, updated) == cutoff,
+        "unconfirmed held readiness",
+    )
+    for aid, old in wave["native_bindings"].items():
+        if old["generation"] != updated["native_bindings"][aid]["generation"]:
+            rebind_reminder(dep, updated, aid, old["generation"], deadline)
+    progress = checked_path(dep.root / "startup-progress.json")
+    persist(progress, {**document(progress), "scope": live.model_dump()})
+    persist(dep.root / "attached.json", observed)
+    persist(dep.root / "startup.json", start.model_dump())
+    persist(dep.root / "readiness.json", ready.model_dump())
+    persist(path, {**evidence, "phase": "verified"})
+    persist(controller, updated)
+    return {"generation": live.generation, "held": True, "deadline": cutoff}

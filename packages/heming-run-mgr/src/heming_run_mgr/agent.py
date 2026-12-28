@@ -169,3 +169,63 @@ def select(name: str, project: str | None, as_json: bool) -> None:
 def reset(as_json: bool) -> None:
     """Restore the prepared instance override or run default."""
     _request("reset", as_json)
+
+
+@agent.group("operation")
+def operation() -> None:
+    """Discover, request and reconcile your organization's operations."""
+
+
+def _operation(action: str, **body: Any) -> None:
+    ctx: _CliContext = click.get_current_context().find_root().obj
+    try:
+        client, _ = ctx.worker_client()
+        _, result = client.request(
+            "GET" if action == "list" else "POST",
+            f"/v1/operations/{action}",
+            body=body or None,
+            retry_transient=False,
+            require_object=True,
+        )
+    except HemingMgrError as exc:
+        raise PublicError(
+            exc.error_code or "operation_failed",
+            "Check operation access and request status.",
+        ) from None
+    click.echo(json.dumps(result, ensure_ascii=False))
+
+
+@operation.command("list")
+def operation_list() -> None:
+    """Show current direct, mediated and unavailable operations."""
+    _operation("list")
+
+
+@operation.command("request")
+@click.argument("name")
+@click.option("--target", required=True)
+@click.option("--key", required=True)
+@click.option("--input", "payload", required=True)
+def operation_request(name: str, target: str, key: str, payload: str) -> None:
+    """Submit a JSON object to one bound operation."""
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        raise click.BadParameter(
+            "Expected a JSON object", param_hint="--input"
+        ) from None
+    _operation("request", name=name, target=target, request_key=key, input=data)
+
+
+@operation.command("status")
+@click.argument("key")
+def operation_status(key: str) -> None:
+    """Look up your own request with its original key."""
+    _operation("status", request_key=key)
+
+
+@operation.command("release")
+@click.argument("key")
+def operation_release(key: str) -> None:
+    """Return your own quiescent host slot using its original request key."""
+    _operation("release", request_key=key)

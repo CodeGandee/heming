@@ -1,0 +1,18 @@
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
+
+[project]
+name = "heming-task-report"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["heming==0.1.0"]
+
+[project.entry-points."heming.tasks"]
+report = "heming_task_report.plugin:ReportTask"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/heming_task_report"]
+
+[project.scripts]
+heming-report-service = "heming_task_report.server:main"

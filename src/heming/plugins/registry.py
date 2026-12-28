@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterable, Mapping
+from copy import copy, deepcopy
 from importlib import metadata
 from typing import Any
 
@@ -32,7 +33,7 @@ from .facilities import FacilityPlugin, FacilityTopic, SkillFragment
 from .hooks import AuditCheckSpec, AuditFinding, HookStage, LifecycleAuditHook
 from .providers import BUILTIN_SERVICE_PROVIDERS, ServiceProviderPlugin
 from .resources import DEFAULT_ROLE_PRIORITIES, ResourceBackendPlugin
-from .tasks import GeneralTaskPlugin, TaskPlugin
+from .tasks import ExtensionRef, GeneralTaskPlugin, TaskPlugin
 
 
 def _instantiate(loaded: Any, ep_name: str, group: str) -> Any:
@@ -95,6 +96,7 @@ class PluginRegistry:
         }
         self._mgr_routes: dict[str, MgrRoutePlugin] = {}
         self._hooks: dict[str, LifecycleAuditHook] = {}
+        self._selected: list[tuple[ExtensionRef, Any]] = []
         self._loaded_groups: set[str] = set()
 
         if include_builtins:
@@ -105,6 +107,18 @@ class PluginRegistry:
     # ------------------------------------------------------------------
     # Registration methods
     # ------------------------------------------------------------------
+
+    def for_member(self, member: str) -> PluginRegistry:
+        """Project already verified plugins without loading any additional code."""
+        if not self._selected:
+            return self
+        scoped = PluginRegistry()
+        scoped._loaded_groups.update(ALL_ENTRY_POINT_GROUPS)
+        for ref, plugin in self._selected:
+            if not ref.members or member in ref.members:
+                scoped._register_by_group(ref.group, plugin, replace=False)
+                scoped._selected.append((ref, plugin))
+        return scoped
 
     def register_task(self, plugin: TaskPlugin, *, replace: bool = False) -> None:
         """Register a :class:`TaskPlugin` under ``plugin.kind``."""
@@ -529,10 +543,42 @@ class PluginRegistry:
         list of str
             Names of plugins mounted onto ``group``.
         """
-        mounted: list[str] = []
-        for plugin in self.cli_plugins(target):
-            plugin.register(group)
+        # Rebuild the extension portion every time a caller reuses its CLI.
+        # Never expose a partially mounted or stale tree on selection failure.
+        previous: dict[str, click.Command]
+        original: dict[str, click.Command]
+        previous, original = vars(group).get("_heming_contributions", ({}, {}))
+        base = {
+            key: original[key] if previous.get(key) is value else value
+            for key, value in group.commands.items()
+            if previous.get(key) is not value or key in original
+        }
+        group.commands = base
+        plugins = self.cli_plugins(target)
+        if not plugins:
+            return []
+
+        def tree(root: click.Group) -> dict[tuple[str, ...], click.Command]:
+            commands: dict[tuple[str, ...], click.Command] = {}
+            for name, command in root.commands.items():
+                commands[(name,)] = command
+                if isinstance(command, click.Group):
+                    for path, child in tree(command).items():
+                        commands[(name, *path)] = child
+            return commands
+
+        draft = copy(group)
+        draft.commands = deepcopy(base)
+        mounted = []
+        for plugin in plugins:
+            before = tree(draft)
+            plugin.register(draft)
+            after = tree(draft)
+            if any(after.get(key) is not value for key, value in before.items()):
+                raise PluginConflictError("CLI command shadows a registered command")
             mounted.append(plugin.name)
+        group.commands = draft.commands
+        vars(group)["_heming_contributions"] = (dict(draft.commands), base)
         return mounted
 
     def error_diagnostics(self) -> dict[str, str]:
@@ -629,6 +675,10 @@ def get_registry(*, load_entrypoints: bool = True) -> PluginRegistry:
     PluginRegistry
         Shared plugin registry initialized with built-in plugins.
     """
+    from .selection import current_registry
+
+    if (active := current_registry()) is not None:
+        return active
     global _GLOBAL_REGISTRY
     with _LOCK:
         if _GLOBAL_REGISTRY is None:

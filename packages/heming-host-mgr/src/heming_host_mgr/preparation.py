@@ -155,7 +155,7 @@ def _launch_inputs(dep: Deployment, runtime: Object) -> Object:
     }
 
 
-def _native_access(run: Path, uid: int) -> None:
+def _native_access(run: Path, uid: int, *, private: bool = False) -> None:
     for root in (run / "inputs", run / "instantiation"):
         grant(checked_path(root), uid, 5)
         for directory, dirs, files in os.walk(root):
@@ -166,6 +166,8 @@ def _native_access(run: Path, uid: int) -> None:
                 item = checked_path(path / name)
                 if item.stat().st_uid == os.geteuid():
                     grant(item, uid, 5 if item.is_dir() else 4)
+    if private:
+        return
     project = checked_path(run / "instantiation/houmao")
     project.mkdir(mode=0o700, exist_ok=True)
     grant(project, uid, 7)
@@ -174,8 +176,14 @@ def _native_access(run: Path, uid: int) -> None:
     os.setxattr(record, "system.posix_acl_default", operator_acl(7, {os.geteuid(): 5}))
 
 
-def _prepare_args(dep: Deployment, plan: Object) -> list[str]:
-    uid, gid = dep.record["worker_uid"], dep.record["worker_gid"]
+def _prepare_args(
+    dep: Deployment, plan: Object, member: Object | None = None
+) -> list[str]:
+    uid, gid = (
+        (member["uid"], member["gid"])
+        if member
+        else (dep.record["worker_uid"], dep.record["worker_gid"])
+    )
     args = [
         "docker",
         "run",
@@ -196,7 +204,17 @@ def _prepare_args(dep: Deployment, plan: Object) -> list[str]:
     ]
     for key in sorted(PROXY_ENV):
         args.extend(["--env", key])
-    for key, value in plan["worker_environment"].items():
+    environment = dict(plan["worker_environment"])
+    if member:
+        environment.update(
+            HOME=member["home"],
+            USER=member["name"],
+            LOGNAME=member["name"],
+            HOUMAO_GLOBAL_REGISTRY_DIR=member["registry"],
+        )
+        for group in member["groups"]:
+            args.extend(["--group-add", str(group)])
+    for key, value in environment.items():
         args.extend(["--env", f"{key}={value}"])
     inputs: list[Object] = [
         *plan["mounts"],
@@ -206,6 +224,30 @@ def _prepare_args(dep: Deployment, plan: Object) -> list[str]:
             "read_only": True,
         },
     ]
+    if member:
+        # Do not bind another checkout, registry or prefix during preparation.
+        inputs = [
+            item
+            for item in inputs
+            if item["target"] in {member["cwd"], "/opt/heming/config/capabilities.json"}
+        ]
+        native = Path(member["project"]).parent
+        for source in (dep.run / "inputs", dep.run / "instantiation", native):
+            inputs.append(
+                {
+                    "source": str(source),
+                    "target": str(source),
+                    "read_only": source != native,
+                }
+            )
+        for kind in ("passwd", "group"):
+            inputs.append(
+                {
+                    "source": str(dep.run / "run-service/accounts" / kind),
+                    "target": "/etc/" + kind,
+                    "read_only": True,
+                }
+            )
     if dep.record.get("worker_trust") or (
         "cccc" in dep.request.services and dep.request.services["cccc"].trust_ref
     ):
@@ -252,20 +294,52 @@ def _native(dep: Deployment, deadline: float) -> Object:
     )
     plan = worker_plan(dep, deadline)
     handoff = _launch_inputs(dep, runtime)
-    _native_access(dep.run, dep.record["worker_uid"])
     network = RunNetwork(docker, document(checked_path(plan["plan"])))
+    members = dep.record["worker_accounts"]["members"]
     try:
         network.connect()
-        result = subprocess.run(
-            _prepare_args(dep, plan),
-            env=docker_environment(),
-            capture_output=True,
-            input=json.dumps(handoff).encode(),
-            timeout=_remaining(deadline),
-            check=False,
-        )
+        if not members:
+            _native_access(dep.run, dep.record["worker_uid"])
+            return _prepare_native(dep, plan, handoff, deadline)
+        aggregate: Object = {
+            "active_agents": 0,
+            "profiles": {},
+            "generations": {},
+            "checkouts": {},
+        }
+        for aid, member in members.items():
+            _native_access(dep.run, member["uid"], private=True)
+            scoped = {
+                **handoff,
+                "member": aid,
+                "checkouts": {aid: handoff["checkouts"][aid]}
+                if handoff["checkouts"]
+                else {},
+            }
+            native = _prepare_native(dep, plan, scoped, deadline, member)
+            aggregate["profiles"].update(native["profiles"])
+            aggregate["generations"][aid] = native["generation"]
+            aggregate["checkouts"].update(native["checkouts"])
+        return aggregate
     finally:
         network.disconnect()
+
+
+def _prepare_native(
+    dep: Deployment,
+    plan: Object,
+    handoff: Object,
+    deadline: float,
+    member: Object | None = None,
+) -> Object:
+    result = subprocess.run(
+        _prepare_args(dep, plan, member),
+        env=docker_environment(),
+        capture_output=True,
+        input=json.dumps(handoff).encode(),
+        timeout=_remaining(deadline),
+        check=False,
+    )
     if result.returncode:
         try:
             error = json.loads(result.stderr)
@@ -280,14 +354,16 @@ def _native(dep: Deployment, deadline: float) -> Object:
             raise Blocked("worker preparation failed: " + error["error"])
         raise Blocked(f"worker preparation process failed (exit {result.returncode})")
     native: Object = json.loads(result.stdout)
+    roster = {handoff["member"]} if member else {a.agent_id for a in dep.request.agents}
     require(
         native["active_agents"] == 0
         and native["generation"]
-        and {row["agent_name"] for row in native["profiles"].values()}
-        == {a.agent_id for a in dep.request.agents}
-        and len(native["profiles"]) == len(dep.request.agents),
+        and {row["agent_name"] for row in native["profiles"].values()} == roster
+        and len(native["profiles"]) == len(roster),
         "prepared native roster",
     )
+    if member:
+        return native
     manifest = document(
         checked_path(dep.run / "instantiation/provenance/manifest.yaml")
     )["prepare"]

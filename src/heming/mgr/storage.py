@@ -257,6 +257,9 @@ class ManagerStore:
                 settings.pop(field)
         if config.host_binding:
             settings["host_binding"] = config.host_binding.get("registration")
+            for section in ("task_revision", "task_runtime", "worker_accounts"):
+                if section in config.host_binding:
+                    settings[section] = config.host_binding[section]
         else:
             settings.pop("host_binding")
         settings["agent_tokens"] = sorted(config.agent_tokens)

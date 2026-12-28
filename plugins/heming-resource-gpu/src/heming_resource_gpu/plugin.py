@@ -8,10 +8,12 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from importlib import resources
+from pathlib import Path
 from typing import Any, Literal
 
 import click
 
+from heming.host_resources import HostProvider
 from heming.plugins import (
     BaseCliPlugin,
     BaseFacilityPlugin,
@@ -105,6 +107,12 @@ class GpuResourceBackendPlugin(BaseResourceBackendPlugin):
         self._leases: dict[str, tuple[str, str, tuple[str, ...]]] = {}
         self._unit_lease: dict[str, str] = {}
         self._discovered = False
+
+    def host_provider(self, root: Path, settings: dict[str, Any]) -> HostProvider:
+        """Serve physical requests through the existing persistent host authority."""
+        from .host.provider import GpuHostProvider
+
+        return GpuHostProvider(root, settings)
 
     def role_priorities(self) -> Mapping[str, int]:
         """Return configurable GPU lease role priorities (for example ``reserved``)."""

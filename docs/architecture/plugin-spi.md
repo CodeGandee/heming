@@ -200,3 +200,27 @@ benchmark = "heming_example.hooks:BenchmarkAuditHook"
 ```
 
 When installed into the same Python environment as `heming`, `get_registry()` discovers and validates each plugin automatically without requiring any edits to core `heming` source code.
+
+## Bind a task to an organization
+
+A task owns rules and results. Organizational assignments give people permission to request actions. Optionally implement `declare_runtime(context: TaskBindingContext) -> TaskRuntimeSpec` on the selected task plugin. The hook runs offline after expansion. Its input contains the public frozen task, registration, final members keyed by instance, validated service views and active policy. An existing plugin without the hook declares zero roles and operations.
+
+For example, build `targets = {key: [row.team] for key, row in context.members.items() if row.role == "synthesizer"}`. This distinguishes two reviewers in the same class. Use those explicit grants on a mediated `OperationSpec` for a task service. Declare closed JSON input and result objects, a logical image key, protocol and dependencies. A shared objective uses `target_type="shared"` and a common target ID. A `ResourceNeed` supplies a kind, consuming role, purpose and count. The deployment operator selects actual pools, limits, credentials and image digests.
+
+Heming replays the declaration and legacy binding hook against public inputs at validation and deployment. Keep both deterministic and free of network calls. A modified grant, provider or roster invalidates the saved task revision. Editing a reusable source has no effect on a frozen run.
+
+Run the offline CLI example and negative binding checks from the project root.
+
+```bash
+pixi run --locked pytest -q tests/unit/test_example_research_debate_fleet.py tests/unit/test_fleet_authoring.py
+```
+
+## Approve a managed inventory
+
+The wheel publisher writes `extensions` in `release.json` from the wheels' entry-point metadata. Each record identifies a distribution, version, group and name. Review each entry in the consuming environment. For a managed fleet, copy the selected entries into the protected target's `approved_extensions`. The task's runtime declaration must match, including any explicit `members` restriction. Installed code in each manager process is trusted. Loading arbitrary task implementations in the manager would expose that process's privileges. Deploy the task server in a separate role and give it a limited client protocol.
+
+The operator uses the task and provider entry points to check a binding. The host checks the protected selection and uses only approved facilities and lifecycle hooks. For a managed release assessment pass the v2 role plan to `heming-host-mgr run release-gate --plan PLAN`. For isolated manager installations an operator can supply a read-only `/etc/heming/extensions.json` with the applicable `extensions` list. The run image receives its selection through the protected `/opt/heming/config/capabilities.json`. Offline authoring can still enumerate installed plugins. A process hosting several runs can scope nested calls with `using_registry(managed_registry(refs))`. An empty list selects built-ins alone.
+
+The run facade selects worker routes from the authenticated member's inventory and checks the active work window. Managed worker plugin routes are observational GETs without raw headers or a manager handle. Use the operation contract for protected effects. Facility topics, command templates and skill fragments come from that same projection. With a shared Linux UID, use the authenticated facade for member-specific commands. UID-only discovery cannot distinguish those members.
+
+Pin each service's protocol independently of its image. The protected `worker_clients` must cover every client version requested by the task. The [report example](../../examples/report-debate/README.md) uses the generic v1 operation client, so the same base agent image also works for the general task.

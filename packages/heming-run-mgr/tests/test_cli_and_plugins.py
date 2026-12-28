@@ -305,9 +305,7 @@ def test_worker_cli_git_skills_peers_and_render(tmp_path: Path) -> None:
     assert export_res.exit_code == 0, export_res.output
     assert (tmp_path / "exported" / "heming-peer-mail" / "SKILL.md").is_file()
 
-    appendix_res = runner.invoke(
-        run_cli.main, ["agent", "skills", "notifier-appendix"]
-    )
+    appendix_res = runner.invoke(run_cli.main, ["agent", "skills", "notifier-appendix"])
     assert appendix_res.exit_code == 0, appendix_res.output
     assert "heming-peer-mail" in appendix_res.output
 
@@ -393,8 +391,7 @@ def test_worker_cli_git_skills_peers_and_render(tmp_path: Path) -> None:
     )
     assert render_res.exit_code == 0, render_res.output
     assert (
-        "[heming.finding] aria -> mateo: Draft ready for critique."
-        in render_res.output
+        "[heming.finding] aria -> mateo: Draft ready for critique." in render_res.output
     )
 
 
@@ -426,3 +423,17 @@ def test_websearch_handoff_snapshot_and_descriptor(
     with websearch_handoff.descriptor({}, {"providers": {}}) as fd:
         assert isinstance(fd, int) and fd >= 0
         assert os.fstat(fd) is not None
+
+
+def test_disabled_service_not_discoverable_or_invocable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from heming_run_mgr import access
+
+    monkeypatch.setattr(access, "access", lambda: ("worker", frozenset({"agent"})))
+    runner = CliRunner()
+    result = runner.invoke(run_cli.main, ["--help"])
+    assert result.exit_code == 0
+    for channel in ("chat", "git", "websearch", "admin", "service"):
+        assert f"\n  {channel} " not in result.output
+        assert runner.invoke(run_cli.main, [channel, "--help"]).exit_code != 0

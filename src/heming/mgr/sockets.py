@@ -274,15 +274,20 @@ def operator_acl(owner: int, grants: dict[int, int]) -> bytes:
 
 
 def prepare_operator_sockets(
-    layout: RunSocketLayout, operator: int, worker: int
+    layout: RunSocketLayout, operator: int, worker: int | set[int]
 ) -> None:
     """Require dedicated bind directories with exactly the expected named access grants."""
-    if len({operator, worker, os.geteuid()}) != 3:
+    workers = {worker} if isinstance(worker, int) else worker
+    if (
+        not workers
+        or operator == os.geteuid()
+        or workers.intersection({operator, os.geteuid()})
+    ):
         raise SocketPathError("Overlapping principals")
     for binding in (layout.admin, layout.agent):
         grants = {os.geteuid(): 7}
         if binding.scope == "agent":
-            grants[worker] = 5
+            grants.update(dict.fromkeys(workers, 5))
         parent = binding.host_path.parent
         info = parent.lstat()
         if (

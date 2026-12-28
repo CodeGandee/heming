@@ -15,7 +15,7 @@ from uuid import uuid4
 from . import support_deadline
 from .containers import inspect_container
 from .deployment import Deployment, attachment_generation, save
-from .support_access import WORKER_UID, grant, worker_launch
+from .support_access import grant, worker_launch, worker_uid
 from .support_inputs import Blocked, Object, _slug, digest, require
 from .support_services import _verify_manager
 from .wave import boot_id, local_snapshot, original_deadline
@@ -189,7 +189,7 @@ def _publish(dep: Deployment, state: Object) -> None:
             "foreign control view",
         )
         current = {"run_id": dep.request.run_id, "agent_id": member.agent_id, **control}
-        uid = dep.record.get("worker_uid", WORKER_UID)
+        uid = worker_uid(dep, member.agent_id)
         if old != current:
             _replace(path, current, worker_uid=uid)
         else:
@@ -258,7 +258,7 @@ def _kickoff(
             continue
         launch = json.loads((dep.run / "launch-receipts" / f"{aid}.json").read_bytes())
         native = [
-            *worker_launch(container_id, stdin=True),
+            *worker_launch(container_id, member=aid, stdin=True),
             "houmao-mgr",
             "--print-json",
             "agents",
@@ -435,6 +435,12 @@ def _transition(dep: Deployment, args: argparse.Namespace, path: Path) -> Object
         args.action == "close" or not state.get("drain"), "authoring cutoff reached"
     )
     if args.action == "continue":
+        from .startup import _scope
+
+        require(
+            _scope(dep).model_dump() == state.get("scope"),
+            "verify role replacement before continuing",
+        )
         require(
             not (dep.root / "worker-recovery.json").exists()
             and not state.get("stopped_worker"),
@@ -523,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
             "status",
             "startup",
             "recover",
+            "reattach",
             "qualify",
             "kickoff",
             "deadline",
@@ -566,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
     support_deadline.options(parser)
     args = parser.parse_args(argv)
     support_deadline.validate(parser, args)
-    if args.action in ("startup", "recover", "qualify", "kickoff"):
+    if args.action in ("startup", "recover", "reattach", "qualify", "kickoff"):
         if not args.owner or not args.owner.strip() or args.timeout <= 0:
             parser.error("provide --owner and a positive timeout")
         if args.action == "qualify" and not args.attempt_id:
@@ -614,6 +621,10 @@ def main(argv: list[str] | None = None) -> int:
                 from .startup import startup
 
                 result = startup(dep, args)
+            elif args.action == "reattach":
+                from .worker_recovery import reattach
+
+                result = reattach(dep, args)
             elif args.action == "recover":
                 from .worker_recovery import recover
 

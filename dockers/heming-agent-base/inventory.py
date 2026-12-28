@@ -132,8 +132,27 @@ def _inventory() -> dict[str, Any]:
 
 def _worker_manager() -> dict[str, Any]:
     """Check the deployed manager under the actual worker identity."""
-    if os.geteuid() != 20002 or os.getegid() != 20002:
-        raise ValueError("Wrong worker identity")
+    config = json.loads((ROOT / "config/capabilities.json").read_bytes())
+    plan = config.get("worker_accounts", {"mode": "shared"})
+    accounts = plan.get("members", {})
+    if plan["mode"] == "shared" and not accounts:
+        if os.geteuid() != 20002 or os.getegid() != 20002:
+            raise ValueError("Wrong worker identity")
+    else:
+        owner = pwd.getpwuid(os.geteuid())
+        if (
+            plan["mode"] != "per-agent"
+            or sum(
+                v["uid"] == os.geteuid()
+                and v["gid"] == os.getegid()
+                and owner.pw_name == v["name"]
+                and owner.pw_dir == os.environ["HOME"] == v["home"]
+                and set(os.getgroups()) == set(v["groups"])
+                for v in accounts.values()
+            )
+            != 1
+        ):
+            raise ValueError("Unbound worker identity")
     if not sys.flags.isolated or "PYTHONPATH" in os.environ:
         raise ValueError("Unverified worker manager import path")
     binary = ENTRY
@@ -233,9 +252,7 @@ if __name__ == "__main__":
         print(
             json.dumps(
                 [
-                    _verify_install(
-                        "heming-fleet-mgr", "heming_fleet_mgr.cli", FLEET
-                    ),
+                    _verify_install("heming-fleet-mgr", "heming_fleet_mgr.cli", FLEET),
                     _verify_install("heming", "heming.fleet.common", FLEET),
                 ]
             )
@@ -250,7 +267,16 @@ if __name__ == "__main__":
         _probe(worker=action == "worker")
     elif action == "accounts":
         for suffix, uid in (("service", 20001), ("worker", 20002)):
-            if pwd.getpwnam("heming-" + suffix).pw_uid != uid:
+            entry = pwd.getpwnam("heming-" + suffix)
+            if entry.pw_uid != uid or entry.pw_gid != uid:
                 raise ValueError("Invalid image user identity")
+        print(
+            json.dumps(
+                {
+                    kind: (Path("/etc") / kind).read_text()
+                    for kind in ("passwd", "group")
+                }
+            )
+        )
     else:
         raise ValueError("Unknown inventory operation")

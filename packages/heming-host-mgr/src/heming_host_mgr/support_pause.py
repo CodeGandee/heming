@@ -75,7 +75,7 @@ def _gateway(
 
     launch = document(checked_path(dep.run / "launch-receipts" / f"{aid}.json"))
     native = [
-        *worker_launch(state["target"]["container_id"]),
+        *worker_launch(state["target"]["container_id"], member=aid),
         "houmao-mgr",
         "--print-json",
         "agents",

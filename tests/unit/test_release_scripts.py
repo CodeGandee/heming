@@ -391,3 +391,25 @@ def test_websearch_blacklist_check_and_apply(tmp_path: Path) -> None:
     client.rules.append({"kind": "keyword", "value": "unexpected"})
     with pytest.raises(ValueError, match="Unexpected rules present"):
         wb.check_policy(fleet, client, policy_file, apply=True)  # type: ignore[arg-type]
+
+
+def test_release_extension_pins_are_derived_from_wheel(tmp_path: Path) -> None:
+    assert dw.extension_inventory(tmp_path, [], "0.1.0") == []
+    wheel = _write_fake_wheel(
+        tmp_path, name="heming-report", version="0.1.0", requires_dist=["heming==0.1.0"]
+    )
+    with ZipFile(wheel, "a") as archive:
+        archive.writestr(
+            "heming_report-0.1.0.dist-info/entry_points.txt",
+            "[heming.tasks]\nreport = unknown:report\n",
+        )
+    assert dw.extension_inventory(tmp_path, ["heming-report"], "0.1.0") == [
+        {
+            "group": "heming.tasks",
+            "name": "report",
+            "version": "0.1.0",
+            "distribution": "heming-report",
+        }
+    ]
+    with pytest.raises(ValueError):
+        dw.extension_inventory(tmp_path, ["heming-report"], "0.2.0")

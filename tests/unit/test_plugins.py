@@ -702,3 +702,183 @@ def test_entry_point_rejects_invalid_plugin_object(
     reg = PluginRegistry(include_builtins=True)
     with pytest.raises(PluginLoadError, match="Expected TaskPlugin"):
         reg.load_entry_points(groups=(EP_TASKS,))
+
+
+def test_runtime_declaration_is_optional_and_closed() -> None:
+    from heming.plugins import TaskBindingContext, TaskRuntimeSpec, task_runtime
+
+    ctx = TaskBindingContext(
+        registration="run", task={}, members={}, services={}, policy={}
+    )
+    assert task_runtime(_BenchmarkTaskPlugin(), ctx) == TaskRuntimeSpec()
+    role = {
+        "role": "reports",
+        "image_key": "app",
+        "protocol": "v1",
+        "private_port": 443,
+    }
+    schema = {"type": "object", "additionalProperties": False}
+    op = {
+        "name": "publish",
+        "action": "publish",
+        "service": "reports",
+        "targets": {"a": ["t"]},
+        "mutating": True,
+        "access": "mediated",
+        "input_schema": schema,
+        "result_schema": schema,
+    }
+    for roles, ops in [
+        ([role, role], []),
+        ([{**role, "dependencies": ["missing"]}], []),
+        ([{**role, "dependencies": ["reports"]}], []),
+        ([role], [op, op]),
+        ([role], [{**op, "access": "direct"}]),
+        ([role], [{**op, "input_schema": {}}]),
+        ([role], [{**op, "service": "unknown"}]),
+    ]:
+        with pytest.raises(ValueError):
+            TaskRuntimeSpec.model_validate({"services": roles, "operations": ops})
+
+
+def test_scoped_activation_checks_metadata_before_loading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    from heming.plugins import (
+        ExtensionRef,
+        PluginLoadError,
+        managed_registry,
+        using_registry,
+    )
+
+    loaded = []
+
+    def point(name, plugin):
+        return SimpleNamespace(
+            name=name,
+            dist=SimpleNamespace(name="example", version="1.0"),
+            load=lambda: loaded.append(name) or plugin,
+        )
+
+    inventory = {
+        EP_TASKS: [
+            point("red", BaseTaskPlugin("red")),
+            point("blue", BaseTaskPlugin("blue")),
+        ]
+    }
+    monkeypatch.setattr(
+        metadata, "entry_points", lambda *, group: inventory.get(group, [])
+    )
+
+    def pin(name):
+        return ExtensionRef(
+            group=EP_TASKS, name=name, distribution="example", version="1.0"
+        )
+
+    with using_registry(managed_registry([pin("red")])):
+        assert get_registry().task_kinds() == ("general", "red")
+        assert loaded == ["red"]
+        with using_registry(managed_registry([pin("blue")])):
+            assert get_registry().task_kinds() == ("blue", "general")
+        assert get_registry().get_task("blue") is None
+    assert loaded == ["red", "blue"]
+    for refs in (
+        [pin("red"), pin("red")],
+        [pin("absent")],
+        [pin("red").model_copy(update={"version": "2"})],
+    ):
+        with pytest.raises(PluginLoadError):
+            managed_registry(refs)
+    inventory[EP_TASKS].append(inventory[EP_TASKS][0])
+    with pytest.raises(PluginLoadError):
+        managed_registry([pin("red")])
+    assert loaded == ["red", "blue"]
+
+
+@pytest.mark.parametrize("target", ["host", "run", "support", "fleet"])
+def test_managed_contributions_are_scoped_to_member_and_run(
+    monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    from heming.commands import mount_cli_plugins
+    from heming.mgr.catalog import command_catalog
+    from heming.mgr.guidance_render import available_topics
+    from heming.plugins import (
+        EP_FACILITIES,
+        EP_HOOKS,
+        EP_MGR_ROUTES,
+        ExtensionRef,
+        managed_registry,
+        using_registry,
+    )
+
+    groups = {
+        f"heming.cli.{target}": _DemoCliPlugin(target),
+        EP_FACILITIES: _AcceleratorFacilityPlugin(),
+        EP_MGR_ROUTES: _DemoRoutePlugin(),
+        EP_HOOKS: _DemoAuditHook(),
+    }
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda *, group: [
+            SimpleNamespace(
+                name="extra",
+                dist=SimpleNamespace(name="package", version="1"),
+                load=lambda: groups[group],
+            )
+        ],
+    )
+    refs = [
+        ExtensionRef(
+            group=g,
+            name="extra",
+            distribution="package",
+            version="1",
+            members=["publisher"],
+        )
+        for g in groups
+    ]
+    all_plugins = managed_registry(refs)
+    assert all_plugins.run_audit_hooks("qualification", {"host": "test"})
+    assert not managed_registry([]).run_audit_hooks("qualification", {})
+    for name, allowed in (("publisher", True), ("reader", False)):
+        with using_registry(all_plugins.for_member(name)) as registry:
+            root = click.Group("test")
+            mount_cli_plugins(root, target)
+            result = CliRunner().invoke(root, ["demo-ping"])
+            assert (result.exit_code == 0) == allowed
+            assert (
+                "demo-ping" in CliRunner().invoke(root, ["--help"]).output
+            ) == allowed
+            assert bool(registry.mgr_routes()) == allowed
+            assert ("accelerator" in available_topics()) == allowed
+            assert ("accel_status" in command_catalog()["commands"]) == allowed
+            assert bool(registry.facility_skill_fragments()) == allowed
+
+
+def test_cli_remount_removes_inactive_commands_and_rejects_collisions() -> None:
+    from click.testing import CliRunner
+
+    from heming.plugins import PluginConflictError
+
+    root = click.Group("test")
+    enabled = PluginRegistry()
+    enabled.register_cli(_DemoCliPlugin())
+    for _ in range(2):
+        enabled.mount_cli_plugins("run", root)
+        assert CliRunner().invoke(root, ["demo-ping"]).exit_code == 0
+    PluginRegistry().mount_cli_plugins("run", root)
+    assert CliRunner().invoke(root, ["demo-ping"]).exit_code != 0
+    protected = click.Command("demo-ping")
+    root.add_command(protected)
+    with pytest.raises(PluginConflictError):
+        enabled.mount_cli_plugins("run", root)
+    assert root.commands == {"demo-ping": protected}

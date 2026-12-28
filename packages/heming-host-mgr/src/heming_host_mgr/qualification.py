@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from heming.lifecycle import Attempt, Readiness, Startup
-from heming.plugins import get_registry
+from heming.plugins.selection import selected
 from heming.support import Agent
 
 from .deployment import Deployment, save
@@ -212,7 +212,7 @@ def _exercise(trial: _Trial, args: argparse.Namespace) -> None:
     journey.perform()
     if args.search:
         journey.search()
-    findings = get_registry().run_audit_hooks(
+    findings = selected({"extensions":dep.record.get("task_extensions",[])}).run_audit_hooks(
         "qualification",
         {
             "run_id": dep.request.run_id,

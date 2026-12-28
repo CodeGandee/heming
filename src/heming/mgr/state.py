@@ -160,6 +160,12 @@ class RunState:
     ) -> None:
         self._config = config
         self._store = store
+        # The host service has exclusive responsibility for physical leases.
+        # Local capacity limits remain usable even if the host is unavailable.
+        if config.host_binding is not None and (
+            resource_backend is not None or config.resource_backend is not None
+        ):
+            raise StateError(409, "managed_backend_requires_host")
         self._registry = registry or get_registry()
         self._backend: ResourceBackendPlugin | None = resource_backend
         if self._backend is None and config.resource_backend is not None:

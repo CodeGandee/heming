@@ -9,12 +9,12 @@ import signal
 import socket
 import socketserver
 import struct
-import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
+from heming.mgr.sockets import operator_acl
 from heming.mgr.state import StateError
 
 from ..models import HostGpuOverride
@@ -124,32 +124,29 @@ class HostServer:
         if (
             path.parent.is_symlink()
             or path.parent.stat().st_uid != os.getuid()
-            or path.parent.stat().st_mode & 0o022
+            or (
+                path.parent.stat().st_mode & 0o022
+                and not (
+                    name
+                    and uid != os.geteuid()
+                    and os.getxattr(path.parent, "system.posix_acl_access")
+                    == operator_acl(7, {uid: 1})
+                )
+            )
         ):
             raise PermissionError
         if name and uid != os.geteuid():
-            # A restrictive service umask must not remove traversal for the
-            # trusted service account. The parent is mounted read-only.
-            if os.geteuid() == 0:
-                path.parent.chmod(0o711)
-            else:
-                subprocess.run(
-                    ["setfacl", "-m", f"u:{uid}:--x", str(path.parent)],
-                    check=True,
-                    timeout=5,
-                )
+            os.setxattr(
+                path.parent, "system.posix_acl_access", operator_acl(7, {uid: 1})
+            )
         if path.is_socket():
             path.unlink()
         server = _Endpoint(str(path), _Handler)
         server.authority = self.authority
         server.registration = name
         path.chmod(0o600)
-        if os.getuid() == 0 or uid == os.getuid():
-            os.chown(path, uid, -1)
-        else:
-            subprocess.run(
-                ["setfacl", "-m", f"u:{uid}:rw", str(path)], check=True, timeout=5
-            )
+        if uid != os.geteuid():
+            os.setxattr(path, "system.posix_acl_access", operator_acl(6, {uid: 6}))
         self.endpoints[path] = server
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
 

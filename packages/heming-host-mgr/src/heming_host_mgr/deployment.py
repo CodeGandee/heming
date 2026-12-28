@@ -7,6 +7,7 @@ import json
 import os
 import socket
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 
 from heming.campaign import (
@@ -17,6 +18,8 @@ from heming.campaign import (
 )
 from heming.mgr.config import ServeConfig, load_config_file
 from heming.mgr.web_policy import WebPolicy
+from heming.plugins import EP_PROVIDERS, PluginRegistry, using_registry
+from heming.plugins.selection import selected
 from heming.python_env import PythonBindings
 from heming.support import Request
 from heming.support_installation import ENV_PREFIX
@@ -198,6 +201,14 @@ class Deployment:
     manifest: RunManifest | None
     teardown_only: bool = False
 
+    @cached_property
+    def providers(self) -> PluginRegistry:
+        """Return the protected deployment's exact provider selection."""
+        return selected(
+            {"extensions": self.record.get("task_extensions", [])},
+            groups=[EP_PROVIDERS],
+        )
+
     @property
     def root(self) -> Path:
         """Return this run's single support root."""
@@ -261,10 +272,6 @@ class Deployment:
         if not self.manifest or scope not in {"agent", "admin"}:
             raise Blocked("missing manager socket")
         if not self.record.get("container_receipt"):
-            return self.manifest.socket_path(
-                "resource_agent" if scope == "agent" else "resource_admin"
-            )
-        if not self.record.get("host_admin_socket"):
             return self.manifest.socket_path(
                 "resource_agent" if scope == "agent" else "resource_admin"
             )
@@ -394,6 +401,7 @@ class Deployment:
         record = json.loads(original)
         require(
             record["schema_version"] == 3
+            and record.get("plan_version") == "v2"
             and record["staging_key"] == stamp_info["staging_key"]
             and record["hostname"] == socket.gethostname()
             and record["run_dir"] == str(run)
@@ -423,9 +431,14 @@ class Deployment:
                 else digest
             )
             require(checksum(Path(source)) == expected, "changed input " + source)
-        request = Request.model_validate_json(
-            (root / "config/support-request.json").read_bytes()
-        )
+        with using_registry(
+            selected(
+                {"extensions": record.get("task_extensions", [])}, groups=[EP_PROVIDERS]
+            )
+        ):
+            request = Request.model_validate_json(
+                (root / "config/support-request.json").read_bytes()
+            )
         require(request.revision == record["revision"], "request revision")
         require(
             record["registration_id"] == request.registration_id,

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from heming.accounts import WorkerAccounts, account_digest
 from heming.fleet.deployment import resolve_deployment
 from heming.python_env import (
     PythonBindings,
@@ -21,12 +22,15 @@ from .deployment import save
 from .python_projects import (
     check_layout,
     identity,
+    isolate_dependencies,
     project_mounts,
     project_summary,
     read_receipt,
     receipt_path,
+    select_accounts,
     selected_environments,
     snapshot,
+    verify_account_projects,
 )
 from .python_templates import project_permissions, read_template, worker_install_env
 from .staging import _locked
@@ -52,6 +56,7 @@ def _install(
     source: Path,
     template: Object,
     environments: list[str],
+    accounts: Object,
 ) -> None:
     root = project.root
     require(
@@ -99,9 +104,15 @@ def _install(
             entry["available"] and not any(binary.glob("heming-*-mgr")),
             f"missing interpreter or unexpected manager for {pair.environment}",
         )
-    project_permissions(root, "dedicated")
+    if project.member:
+        isolate_dependencies(
+            project, accounts["members"][project.member]["uid"], prepare=True
+        )
+    else:
+        project_permissions(root, "dedicated")
     record = {
         "version": 1,
+        "account_digest": account_digest(accounts),
         "project": project.model_dump(mode="json"),
         "layout": "dedicated",
         "identity": identity(root),
@@ -122,12 +133,17 @@ def _install(
 
 
 def _prepare_owned(
-    space: Path, bindings: PythonBindings, key: str, project: PythonProject
+    space: Path,
+    bindings: PythonBindings,
+    key: str,
+    project: PythonProject,
+    accounts: Object,
 ) -> None:
     assert project.run_id and project.template
     root = checked_path(project.root)
     require(
-        root == run_project_root(space, bindings.fleet_id, project.run_id)
+        root
+        == run_project_root(space, bindings.fleet_id, project.run_id, project.member)
         and reject_checkout(root)
         and not any((folder / ".git").exists() for folder in root.parents),
         "invalid run-owned Pixi destination",
@@ -163,10 +179,14 @@ def _prepare_owned(
             )
         else:
             template["template_sha256"] = pin
-            _install(space, bindings, key, project, source, template, environments)
+            _install(
+                space, bindings, key, project, source, template, environments, accounts
+            )
 
 
-def prepare_projects(space: Path, bindings: PythonBindings) -> Object:
+def prepare_projects(
+    space: Path, bindings: PythonBindings, accounts: Object | None = None
+) -> Object:
     """Verify shared projects and prepare the selected run-owned project once.
 
     Parameters
@@ -175,6 +195,8 @@ def prepare_projects(space: Path, bindings: PythonBindings) -> Object:
         Absolute operator workspace root.
     bindings : PythonBindings
         Resolved projects and initial selections from the verified binding.
+    accounts : dict, optional
+        Runtime identity map for isolated members.
 
     Returns
     -------
@@ -182,6 +204,9 @@ def prepare_projects(space: Path, bindings: PythonBindings) -> Object:
         Stable public project identities, without cache paths or credentials.
     """
     checked_path(space)
+    accounts = accounts or WorkerAccounts().resolve(
+        space, {}, operator=os.geteuid(), groups=set()
+    )
     for key, project in bindings.projects.items():
         if project.scope != "per-run":
             read_receipt(project)
@@ -193,19 +218,22 @@ def prepare_projects(space: Path, bindings: PythonBindings) -> Object:
                     )
     for key, project in bindings.projects.items():
         if project.scope == "per-run":
-            _prepare_owned(space, bindings, key, project)
+            _prepare_owned(space, bindings, key, project, accounts)
+    verify_account_projects(bindings, accounts)
     evidence = snapshot(bindings, initial=True)
     project_mounts(bindings, evidence)
     return project_summary(evidence)
 
 
-def prepare_python(run: Path) -> Object:
+def prepare_python(run: Path, host_config: Path | None = None) -> Object:
     """Prepare worker Python at the bound target without provider or hardware access.
 
     Parameters
     ----------
     run : Path
         Absolute Heming run directory with frozen inputs and instantiation.
+    host_config : Path, optional
+        Operator target with the same account selection used by staging.
 
     Returns
     -------
@@ -222,9 +250,36 @@ def prepare_python(run: Path) -> Object:
         "run path differs from instantiation",
     )
     bindings = resolve_instantiation(root)
-    projects = prepare_projects(run.parents[3], bindings) if bindings else {}
+    from .host_target import read_target
+
+    selection = (
+        read_target(host_config).worker_accounts if host_config else WorkerAccounts()
+    )
+    accounts = selection.resolve(
+        run,
+        {
+            aid: str(Path(cfg["workspace_root"]) / row["workdir"])
+            for aid, row in deployment.docs["agents"].items()
+        },
+        operator=os.geteuid(),
+        groups={os.getegid(), *os.getgroups()},
+    )
+    pin = checked_path(run / "worker-accounts.json")
+    evidence = {"account_digest": account_digest(accounts)}
+    if pin.exists():
+        from .support_inputs import document
+
+        require(document(pin) == evidence, "changed worker account plan")
+    projects = (
+        prepare_projects(run.parents[3], select_accounts(bindings, accounts), accounts)
+        if bindings
+        else {}
+    )
+    if not pin.exists():
+        save(pin, evidence)
     return {
         "status": "prepared",
+        **evidence,
         "fleet_id": cfg["fleet_id"],
         "run_id": cfg["run_id"],
         "projects": projects,

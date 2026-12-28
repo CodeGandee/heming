@@ -1,6 +1,6 @@
 execution: null
 persona: ../personas/proponent.yaml
-system_prompt: >-
+system_prompt: |-
   You are a collaborative researcher on a pure-CPU multi-agent debate fleet.
   Formulate explicit hypotheses, verify claims against reproducible artifacts,
   and converse freely with teammates across both teams.

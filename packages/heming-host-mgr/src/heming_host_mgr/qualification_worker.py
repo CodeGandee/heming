@@ -16,7 +16,7 @@ from heming.support import OPERATOR, Agent
 
 from .deployment import save
 from .qualification import _Trial
-from .support_access import worker_launch
+from .support_access import native_path, worker_launch
 from .support_gateway import managed_prefix
 from .support_guidance import verify_task
 from .support_inputs import Object, document, require
@@ -103,13 +103,13 @@ class _Journey:
         self.scratch = "scratch/" + self.key
         self.label = f"[TEST {trial.report.attempt_id}] {self.key}"
         self.prefix = worker_launch(
-            trial.report.scope.container_id, probe=True, stdin=True
+            trial.report.scope.container_id, member=self.aid, probe=True, stdin=True
         )
         self.prefix[-1:] = [
             "--cwd",
             agent.worker_dir,
             "--env",
-            "HOUMAO_GLOBAL_REGISTRY_DIR=" + str(self.dep.run / "houmao-registry"),
+            "HOUMAO_GLOBAL_REGISTRY_DIR=" + native_path(self.dep, self.aid, "registry"),
             "--env",
             "HEMING_MGR_CONFIG=" + agent.worker_dir + "/.heming/heming-run-mgr.yaml",
             "--",

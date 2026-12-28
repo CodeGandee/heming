@@ -143,6 +143,11 @@ def prepare_deployment(root: Path, supplied: _Row) -> _Row:
     config = bindings["config"]
     work = Path(config["workspace_root"]) / "agents"
     workers = bindings["agents"]
+    member = supplied.get("member")
+    if member is not None:
+        if member not in workers:
+            raise ValueError("unknown isolated worker")
+        workers = {member: workers[member]}
     sources = supplied["checkouts"]
     refs = frozenset(supplied["model_relay_refs"])
     if (
@@ -159,8 +164,10 @@ def prepare_deployment(root: Path, supplied: _Row) -> _Row:
         )
     ):
         raise ValueError("preparation scope or Git binding drift")
-    prior = read_yaml(root / "provenance/manifest.yaml").get("prepare")
-    native = inspect_project(root) if prior else None
+    base = root if member is None else root.parent / "worker-runtime" / member
+    receipt = base / "provenance/manifest.yaml"
+    prior = read_yaml(receipt).get("prepare") if receipt.exists() else None
+    native = inspect_project(root, member=member) if prior else None
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             aid: pool.submit(_checkout, work / aid, data, supplied["seed"])
@@ -168,5 +175,5 @@ def prepare_deployment(root: Path, supplied: _Row) -> _Row:
         }
         commits = {aid: request.result() for aid, request in futures.items()}
     if native is None:
-        native = prepare(root, relay_refs=refs)
+        native = prepare(root, relay_refs=refs, member=member)
     return {**native, "checkouts": commits}

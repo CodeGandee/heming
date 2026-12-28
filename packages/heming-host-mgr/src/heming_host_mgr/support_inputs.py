@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import Any
 import yaml  # type: ignore[import-untyped]
 
 from heming.fleet.deployment import FleetDeployment, resolve_deployment
+from heming.plugins import EP_PROVIDERS
+from heming.plugins.selection import selected as selected_plugins
 from heming.python_env import PythonBindings, resolve_instantiation
 from heming.service_bindings import ServiceBindings
 from heming.support import Request, revision_for
@@ -163,7 +166,12 @@ class Selection:
             return {}
         installation = self.installation(run)
         support = installation / "support"
-        enabled = worker_routes(self.settings.get("_local_services", self.bundled))
+        enabled = worker_routes(
+            self.settings.get("_local_services", self.bundled),
+            registry=selected_plugins(
+                self.runtime.get("task_runtime", {}), groups=[EP_PROVIDERS]
+            ),
+        )
         requested = self.settings.get("enabled")
         previous = support / "config/installation.json"
         if requested is None and previous.is_file():
@@ -224,12 +232,23 @@ def resolve(run: Path, host_config: Path) -> Selection:
     Selection
         Validated support request and host staging inputs.
     """
-    from .endpoint_inputs import project_services
+    from heming.plugins import EP_TASKS, managed_registry, using_registry
+
     from .host_target import read_target
-    from .stage_plan import schedule_for
 
     checked_path(run)
     target = read_target(host_config)
+    registry = managed_registry(
+        target.approved_extensions, groups=[EP_TASKS, EP_PROVIDERS]
+    )
+    with using_registry(registry):
+        return _resolve(run, host_config, target)
+
+
+def _resolve(run: Path, host_config: Path, target: Any) -> Selection:
+    from .endpoint_inputs import project_services
+    from .stage_plan import schedule_for
+
     runtime = target.model_dump(mode="json", exclude_none=True)
     runtime["host"] = target.hostname
     settings = runtime["support"]
@@ -377,6 +396,48 @@ def resolve(run: Path, host_config: Path) -> Selection:
                 entry["allowed_cross_team_channels"] = cross_channels
             raw["agents"].append(entry)
 
+        runtime["worker_accounts"] = target.worker_accounts.resolve(
+            run,
+            {a["agent_id"]: a["worker_dir"] for a in raw["agents"]},
+            operator=os.geteuid(),
+            groups={os.getegid(), *os.getgroups()},
+        )
+        from heming.plugins import TaskRuntimeSpec
+        from heming.plugins.selection import verify_selection
+
+        verify_selection(
+            TaskRuntimeSpec.model_validate(cfg["task_runtime"]).extensions,
+            target.approved_extensions,
+            fleet.fleet["task"]["kind"],
+            {row["kind"] for row in fleet.resources["service_providers"].values()},
+            set(fleet.docs["agents"]),
+        )
+        from .role_plan import resolve_roles
+
+        runtime.update(
+            resolve_roles(
+                target, cfg, services, credentials, raw, runtime.get("provider_routes")
+            )
+        )
+        from heming.accounts import account_digest
+
+        from .python_projects import select_accounts, verify_account_projects
+
+        accounts = runtime["worker_accounts"]
+        pin = checked_path(run / "worker-accounts.json")
+        if pin.exists() or accounts["mode"] == "per-agent":
+            require(
+                pin.is_file()
+                and pin.stat().st_uid == os.geteuid()
+                and not pin.stat().st_mode & 0o077
+                and pin.stat().st_nlink == 1
+                and document(pin) == {"account_digest": account_digest(accounts)},
+                "missing or changed worker account preparation",
+            )
+            sources["accounts"] = pin
+        assert bindings
+        bindings = select_accounts(bindings, accounts)
+        verify_account_projects(bindings, accounts)
         schedule = schedule_for(fleet, target)
         runtime.update(
             slots=schedule["slots"],

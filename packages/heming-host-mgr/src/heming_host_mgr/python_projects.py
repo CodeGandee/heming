@@ -6,13 +6,121 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import time
 from pathlib import Path
 
-from heming.python_env import PythonBindings, PythonProject, observe
+from heming.accounts import account_digest
+from heming.mgr.sockets import operator_acl
+from heming.python_env import PythonBindings, PythonPair, PythonProject, observe
 
 from .support_inputs import Object, checked_path, digest, require
+
+
+def select_accounts(bindings: PythonBindings, plan: Object) -> PythonBindings:
+    """Derive separate run-owned installations and immutable shared dependencies."""
+    if plan["mode"] == "shared":
+        return bindings
+    members = plan["members"]
+    projects: dict[str, PythonProject] = {}
+    choices: dict[str, PythonPair] = {}
+    for key, p in bindings.projects.items():
+        if p.scope != "per-run":
+            projects[key] = p.model_copy(update={"read_only": True})
+    for aid in sorted(members):
+        pair = bindings.selection(aid)
+        p = bindings.projects[pair.project]
+        if p.scope == "per-run":
+            require(aid not in projects, "ambiguous private project name")
+            projects[aid] = PythonProject.model_validate(
+                {
+                    **p.model_dump(),
+                    "manifest": p.root.with_name("pixi-" + aid) / "pixi.toml",
+                    "member": aid,
+                }
+            )
+            pair = PythonPair(project=aid, environment=pair.environment)
+        choices[aid] = pair
+    return PythonBindings(
+        fleet_id=bindings.fleet_id,
+        projects=projects,
+        default=next(iter(choices.values())),
+        overrides=choices,
+    )
+
+
+def isolate_dependencies(
+    project: PythonProject, uid: int | None, *, prepare: bool = False
+) -> None:
+    """Detach cache aliases before ACL publication and reject unsafe sharing.
+
+    Parameters
+    ----------
+    project, uid
+        Private installation and principal, or immutable external project and None.
+    prepare
+        Only a fresh operator installation may grant access or copy linked files.
+    """
+    root = checked_path(project.root)
+    require(
+        (uid is not None and project.member) or (project.read_only and not prepare),
+        "invalid dependency policy",
+    )
+    access = "system.posix_acl_access"
+    for path in (root, *root.rglob("*")):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            require(path.resolve().is_relative_to(root), "external Pixi link")
+            continue
+        directory = stat.S_ISDIR(info.st_mode)
+        require(directory or stat.S_ISREG(info.st_mode), "unexpected dependency file")
+        if prepare and not directory and info.st_nlink > 1:
+            require(info.st_uid == os.geteuid(), "foreign dependency alias")
+            fresh = path.with_name(".detached-" + path.name)
+            with fresh.open("xb") as stream, path.open("rb") as original:
+                shutil.copyfileobj(original, stream)
+                os.fchmod(stream.fileno(), info.st_mode & 0o755)
+            fresh.replace(path)
+            info = path.lstat()
+        require(directory or info.st_nlink == 1, "unsafe dependency hard link")
+        if uid is None:
+            require(
+                info.st_uid in {0, os.geteuid()} and not info.st_mode & 0o022,
+                "writable shared dependency",
+            )
+            continue
+        if info.st_uid == uid and not prepare:
+            continue
+        require(info.st_uid == os.geteuid(), "foreign dependency owner")
+        read = 5 if directory or info.st_mode & 0o100 else 4
+        writable = not path.is_relative_to(root / "wheels")
+        acl = operator_acl(read | 2, {uid: read | 2 if writable else read, 20001: read})
+        if prepare:
+            os.setxattr(path, access, acl)
+            if directory and writable:
+                os.setxattr(
+                    path,
+                    "system.posix_acl_default",
+                    operator_acl(7, {os.geteuid(): 5, 20001: 5, uid: 7}),
+                )
+        require(
+            os.getxattr(path, access) == acl, "changed private dependency permissions"
+        )
+
+
+def verify_account_projects(bindings: PythonBindings, plan: Object) -> None:
+    """Recheck account selection and all executable dependency boundaries."""
+    for project in bindings.projects.values():
+        if project.member:
+            require(
+                read_receipt(project).get("account_digest") == account_digest(plan),
+                "changed worker account plan",
+            )
+            isolate_dependencies(project, plan["members"][project.member]["uid"])
+        elif plan["mode"] == "per-agent":
+            require(project.read_only, "writable shared project")
+            isolate_dependencies(project, None)
 
 
 def receipt_path(root: Path) -> Path:
@@ -90,7 +198,7 @@ def read_receipt(project: PythonProject) -> Object:
     record: Object = json.loads(path.read_bytes())
     require(
         record["version"] == 1
-        and record["project"] == project.model_dump(mode="json")
+        and record["project"] == project.model_dump(mode="json", exclude={"read_only"})
         and record["identity"] == identity(root),
         "substituted Pixi project or foreign scope",
     )
@@ -253,7 +361,7 @@ def project_mounts(
                 ),
                 "overlapping Pixi projects",
             )
-        result.extend((path, False) for path in paths)
+        result.extend((path, project.read_only) for path in paths)
         result.append((root / "wheels", True))
     return result
 

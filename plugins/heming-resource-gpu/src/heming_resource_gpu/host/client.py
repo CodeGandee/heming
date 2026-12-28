@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from heming.host_resources import ResourceClient, ResourceError
 from heming.mgr.client import UnixHTTPConnection
 
 from .contracts import (
@@ -76,10 +77,14 @@ class HostClient:
         generation: int,
         *,
         timeout: float = 30,
+        role: str = "agent",
+        purpose: str | None = None,
     ) -> None:
         self.path = socket_path
         self.registration = registration
         self.generation = generation
+        self.role = role
+        self.purpose = purpose
         self.timeout = timeout
 
     def call(
@@ -94,6 +99,22 @@ class HostClient:
             request_id=uuid4().hex if request_id is None else request_id,
             payload=payload,
         )
+        if self.purpose:
+            client = ResourceClient(
+                self.path, self.registration, self.role, self.generation
+            )
+            try:
+                result = client.provider(self.purpose, req.model_dump(mode="json"))
+            except ResourceError as exc:
+                raise HostError(
+                    str(exc),
+                    {"denied": 403, "conflict": 409, "not_found": 404}.get(
+                        str(exc), 503
+                    ),
+                ) from None
+            if "error" in result:
+                raise HostError(result["error"], result["status"])
+            return result["result"]
         data = _post(
             self.path, self.timeout, "/v1/request", req.model_dump_json().encode()
         )

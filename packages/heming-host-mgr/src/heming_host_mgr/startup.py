@@ -8,6 +8,7 @@ import subprocess
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
 from typing import Any
 
 from heming.campaign import uds_request
@@ -26,7 +27,7 @@ from .launch_records import (
     Operation,
     failure,
 )
-from .support_access import WORKER_UID, worker_launch
+from .support_access import native_path, worker_launch, worker_uid
 from .support_control import _replace, _supervise
 from .support_inputs import Blocked, Object, checked_path, digest, document, require
 from .support_services import _invoke
@@ -40,7 +41,17 @@ from .support_workers import (
 
 
 def _scope(dep: Deployment) -> DeploymentScope:
-    record = document(checked_path(dep.record["container_receipt"]))
+    from .containers import operate
+
+    record = operate(
+        "inspect",
+        checked_path(dep.record["container_receipt"]),
+        attachment_generation(dep.record),
+    )
+    require(
+        record["roles"]["agent"]["ready"] and not record.get("drained"),
+        "missing authorized task dependencies",
+    )
     registration = dep.request.registration_id
     generation = attachment_generation(dep.record)
     obj = inspect_container(record["container_id"])
@@ -155,12 +166,12 @@ def _prefix(
     dep: Deployment, start: Startup, actor: Agent, *, probe: bool = True
 ) -> list[str]:
     cwd = checked_path(actor.worker_dir)
-    prefix = worker_launch(start.scope.container_id, probe=probe)
+    prefix = worker_launch(start.scope.container_id, member=actor.agent_id, probe=probe)
     prefix[-1:] = [
         "--cwd",
         str(cwd),
         "--env",
-        "HOUMAO_GLOBAL_REGISTRY_DIR=" + str(dep.run / "houmao-registry"),
+        "HOUMAO_GLOBAL_REGISTRY_DIR=" + native_path(dep, actor.agent_id, "registry"),
         "--",
     ]
     return prefix
@@ -204,7 +215,7 @@ def _launch(
         "--print-json",
         "project",
         "--project-dir",
-        str(dep.run / "instantiation/houmao"),
+        native_path(dep, aid, "project"),
         "agents",
         "launch",
         "--profile",
@@ -364,20 +375,30 @@ def _observe(
 def _owner(dep: Deployment, actor: Agent, identity: Object) -> None:
     """Check the public execution context before trusting a registry identity."""
     context = identity.get("execution_context") or {}
+    member = dep.record["worker_accounts"]["members"].get(actor.agent_id)
+    if member:
+        require(
+            context.get("gid") == member["gid"]
+            and sorted(context.get("groups", [])) == sorted(member["groups"]),
+            "foreign worker groups",
+        )
     require(
         identity.get("agent_id") == identity.get("agent_name") == actor.agent_id
         and identity.get("management_kind") == "local_lifecycle"
         and identity.get("lifecycle_owner") == "local"
         and identity.get("lifecycle_state") in ("active", "stopped")
-        and context.get("uid") == WORKER_UID
+        and context.get("uid") == worker_uid(dep, actor.agent_id)
         and isinstance(context.get("context_id"), str)
         and context["context_id"]
-        and context.get("account") == "heming-worker"
+        and context.get("account")
+        == dep.record["worker_accounts"]["members"]
+        .get(actor.agent_id, {})
+        .get("name", "heming-worker")
         and context.get("transport") == "local"
         and isinstance(context.get("tmux_socket"), str)
         and context["tmux_socket"].startswith("/")
         and context.get("project_root") == actor.worker_dir
-        and context.get("registry_root") == str(dep.run / "houmao-registry")
+        and context.get("registry_root") == native_path(dep, actor.agent_id, "registry")
         and isinstance(identity.get("manifest_path"), str)
         and identity["manifest_path"],
         "foreign or inactive Houmao owner " + actor.agent_id,
@@ -388,11 +409,24 @@ def _inventories(
     dep: Deployment, start: Startup, deadline: float, *, probe: bool = True
 ) -> dict[str, Object]:
     """Verify membership in both public inventories under the selected registry."""
-    root = dep.run / "instantiation/houmao"
+    if dep.record["worker_accounts"]["mode"] == "shared":
+        return _inventory(dep, start, deadline, None, probe=probe)
+    combined: dict[str, Object] = {}
+    for actor in dep.request.agents:
+        observed = _inventory(dep, start, deadline, actor.agent_id, probe=probe)
+        combined.update(observed)
+    _distinct_sockets(combined)
+    return combined
+
+
+def _inventory(
+    dep: Deployment, start: Startup, deadline: float, member: str | None, *, probe: bool
+) -> dict[str, Object]:
+    root = Path(native_path(dep, member or "", "project"))
     cli = [
-        *worker_launch(start.scope.container_id, probe=probe)[:-1],
+        *worker_launch(start.scope.container_id, member=member, probe=probe)[:-1],
         "--env",
-        "HOUMAO_GLOBAL_REGISTRY_DIR=" + str(dep.run / "houmao-registry"),
+        "HOUMAO_GLOBAL_REGISTRY_DIR=" + native_path(dep, member or "", "registry"),
         "--",
         "houmao-mgr",
         "--print-json",
@@ -417,7 +451,7 @@ def _inventories(
             ):
                 raise Blocked("invalid launch inventory")
             require(
-                aid in start.roster and aid not in visible,
+                aid in start.roster and aid not in visible and member in (None, aid),
                 "foreign agents in launch scope",
             )
             visible[aid] = entry
@@ -799,7 +833,12 @@ def startup(dep: Deployment, args: argparse.Namespace) -> Object:
     folder.mkdir(mode=0o700, exist_ok=True)
     records = {
         aid: LaunchRecord.load(
-            folder, start, aid, lookup[aid][0], actors[aid].worker_dir
+            folder,
+            start,
+            aid,
+            lookup[aid][0],
+            actors[aid].worker_dir,
+            project=native_path(dep, aid, "project"),
         )
         for aid in order
     }

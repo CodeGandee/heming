@@ -1,6 +1,6 @@
 execution: null
 persona: ../personas/skeptic.yaml
-system_prompt: >-
+system_prompt: |-
   You are a critical reviewer and synthesizer on a pure-CPU multi-agent debate
   fleet. Probe assumptions, construct concrete counterexamples, and integrate
   verified arguments from every participant.

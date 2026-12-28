@@ -162,7 +162,12 @@ def test_multi_worker_team_does_not_require_handoffs() -> None:
                 "critic": {"class": "researcher", "count": 1},
             },
             "handoffs": [
-                {"from": "builder", "to": "critic", "event": "ready_for_review", "channel": "chat"}
+                {
+                    "from": "builder",
+                    "to": "critic",
+                    "event": "ready_for_review",
+                    "channel": "chat",
+                }
             ],
         }
     )
@@ -173,7 +178,12 @@ def test_multi_worker_team_does_not_require_handoffs() -> None:
             {
                 "roles": {"builder": {"class": "researcher", "count": 2}},
                 "handoffs": [
-                    {"from": "builder", "to": "missing", "event": "review", "channel": "chat"}
+                    {
+                        "from": "builder",
+                        "to": "missing",
+                        "event": "review",
+                        "channel": "chat",
+                    }
                 ],
             }
         )
@@ -186,7 +196,10 @@ def test_communication_topology_validation() -> None:
 
     with pytest.raises(ValidationError):
         FleetCommunication.model_validate(
-            {"topology": "team-only", "cross_team": {"enabled": True, "discovery": "summary"}}
+            {
+                "topology": "team-only",
+                "cross_team": {"enabled": True, "discovery": "summary"},
+            }
         )
 
     cross_team = FleetCommunication.model_validate(
@@ -207,7 +220,9 @@ def test_communication_topology_validation() -> None:
     assert cross_team.cross_team is not None and cross_team.cross_team.enabled
 
     open_fleet = FleetCommunication.model_validate({"topology": "open-fleet"})
-    assert open_fleet.cross_team is not None and open_fleet.cross_team.discovery == "full"
+    assert (
+        open_fleet.cross_team is not None and open_fleet.cross_team.discovery == "full"
+    )
 
     with pytest.raises(ValidationError):
         FleetCommunication.model_validate({"topology": "channel-groups"})
@@ -217,7 +232,10 @@ def test_communication_topology_validation() -> None:
             "topology": "channel-groups",
             "channel_groups": {
                 "design-council": {
-                    "members": {"teams": ["alpha"], "roles": [{"team": "beta", "role": "lead"}]},
+                    "members": {
+                        "teams": ["alpha"],
+                        "roles": [{"team": "beta", "role": "lead"}],
+                    },
                     "channels": ["chat"],
                     "description": "Cross-team design sync",
                 }
@@ -254,7 +272,9 @@ def test_persona_composition_freeze_bind_and_peer_directory(tmp_path: Path) -> N
                 "occupation": {"title": "Research integrator"},
                 "skills": ["Technical writing", "Trade-off synthesis"],
                 "style": "Calm and structured.",
-                "communication_norms": ["Summarize open disagreements before concluding."],
+                "communication_norms": [
+                    "Summarize open disagreements before concluding."
+                ],
             }
         )
     )
@@ -300,9 +320,7 @@ def test_persona_composition_freeze_bind_and_peer_directory(tmp_path: Path) -> N
     }
 
     spec_dir = tmp_path / "specialization"
-    materials.specialize(
-        templates, spec_dir, args, catalog=installed_catalog()
-    )
+    materials.specialize(templates, spec_dir, args, catalog=installed_catalog())
     inspected = materials.validate_specialization(spec_dir)
     assert inspected["communication"]["topology"] == "cross-team"
 
@@ -319,7 +337,9 @@ def test_persona_composition_freeze_bind_and_peer_directory(tmp_path: Path) -> N
     }
     bind_args["persona_overrides"] = {
         "core-001-researcher-001": {
-            "behaviors": {"general": ["Private operator note: prioritize latency traces."]}
+            "behaviors": {
+                "general": ["Private operator note: prioritize latency traces."]
+            }
         }
     }
 
@@ -331,16 +351,32 @@ def test_persona_composition_freeze_bind_and_peer_directory(tmp_path: Path) -> N
     teams = bound["teams"]
 
     # Check Persona x Role/Class x ExecutionProfile bindings.
-    assert agents["core-001-researcher-001"]["persona"] == "inputs/personas/researcher.yaml"
-    assert agents["core-001-researcher-002"]["persona"] == "inputs/personas/synthesizer.yaml"
+    assert (
+        agents["core-001-researcher-001"]["persona"]
+        == "inputs/personas/researcher.yaml"
+    )
+    assert (
+        agents["core-001-researcher-002"]["persona"]
+        == "inputs/personas/synthesizer.yaml"
+    )
     assert agents["review-001-critic-001"]["persona"] == "inputs/personas/skeptic.yaml"
-    assert agents["review-001-editor-001"]["persona"] == "inputs/personas/synthesizer.yaml"
+    assert (
+        agents["review-001-editor-001"]["persona"] == "inputs/personas/synthesizer.yaml"
+    )
 
     # Private persona overrides appear in instructions/<id>/persona.md, NOT public agents.yaml or provenance.
-    persona_md = (bound_dir / "instructions/core-001-researcher-001/persona.md").read_text()
+    persona_md = (
+        bound_dir / "instructions/core-001-researcher-001/persona.md"
+    ).read_text()
     assert "Private operator note: prioritize latency traces." in persona_md
-    assert "Private operator note" not in (bound_dir / "run-service/agents.yaml").read_text()
-    assert "Private operator note" not in (bound_dir / "provenance/manifest.yaml").read_text()
+    assert (
+        "Private operator note"
+        not in (bound_dir / "run-service/agents.yaml").read_text()
+    )
+    assert (
+        "Private operator note"
+        not in (bound_dir / "provenance/manifest.yaml").read_text()
+    )
 
     # Team charter and communication reachability are bound cleanly without handoffs.
     assert teams["handoffs"] == []
@@ -520,7 +556,10 @@ def test_facility_plugin_augments_harness_bundle() -> None:
     assert augmented.digest != base.digest
     assert "references/facilities/sandbox.md" in augmented.files
     index_text = augmented.files["references/facilities.md"].decode("utf-8")
-    assert "| `sandbox` | How can I run an isolated sandbox check? | [Sandbox runner](facilities/sandbox.md) |" in index_text
+    assert (
+        "| `sandbox` | How can I run an isolated sandbox check? | [Sandbox runner](facilities/sandbox.md) |"
+        in index_text
+    )
 
 
 def test_run_policy_and_bindings_have_no_domain_hardcoding() -> None:
@@ -534,3 +573,133 @@ def test_run_policy_and_bindings_have_no_domain_hardcoding() -> None:
     assert "competition_id" not in schema_text
     assert "scoring" not in schema_text
     assert "Bindings" in str(Bindings.model_json_schema())
+
+
+def test_final_roster_controls_grants_and_binding_revision(tmp_path: Path) -> None:
+    from shutil import copytree
+
+    from heming.plugins import TaskBindingContext, TaskRuntimeSpec
+
+    class Reports(BaseTaskPlugin):
+        def declare_runtime(self, context: TaskBindingContext) -> TaskRuntimeSpec:
+            schema = {"type": "object", "additionalProperties": False}
+            assert context.services["chat"]["kind"] == "cccc"
+            return TaskRuntimeSpec.model_validate(
+                {
+                    "services": [
+                        {
+                            "role": "report",
+                            "image_key": "reports",
+                            "protocol": "v1",
+                            "private_port": 445,
+                        }
+                    ],
+                    "resources": [
+                        {
+                            "role": "report",
+                            "kind": "slot",
+                            "purpose": "issue",
+                            "quantity": 1,
+                        }
+                    ],
+                    "operations": [
+                        {
+                            "name": "report.publish",
+                            "service": "report",
+                            "action": "publish",
+                            "targets": {
+                                mid: [row.team]
+                                for mid, row in context.members.items()
+                                if row.role == "synthesizer"
+                            },
+                            "access": "mediated",
+                            "mutating": True,
+                            "input_schema": schema,
+                            "result_schema": schema,
+                        }
+                    ],
+                }
+            )
+
+    registry = PluginRegistry()
+    registry.register_task(Reports("reports"))
+    set_registry(registry)
+    src = copytree(Path("examples/research-debate-fleet"), tmp_path / "source")
+    spec = read_yaml(src / "fleet-spec.yaml")
+    spec["task"]["kind"] = "reports"
+    spec["teams"]["critique"]["count"] = 2
+    write_yaml(src / "fleet-spec.yaml", spec)
+    materials.freeze(src, tmp_path / "inputs")
+    root = tmp_path / "instantiation"
+    binding.bind(tmp_path / "inputs", root, read_yaml(src / "bindings.yaml"))
+    config = root / "run-service/config.yaml"
+    original = read_yaml(config)
+    runtime = original["task_runtime"]
+    assert runtime["operations"][0]["targets"] == {
+        f"critique-00{i}-synthesizer-001": [f"critique-00{i}"] for i in (1, 2)
+    }
+    assert runtime["resources"] == [
+        {"role": "report", "kind": "slot", "quantity": 1, "purpose": "issue"}
+    ]
+    spec["task"]["kind"] = "general"
+    write_yaml(src / "fleet-spec.yaml", spec)
+    resolved = deployment.resolve_deployment(root)
+    assert not resolved.assignment["handoffs"]
+    assert resolved.resources["task_runtime"] == runtime
+    for key in ("task_binding", "grant", "role"):
+        edited = read_yaml(config)
+        if key == "task_binding":
+            edited[key]["forged"] = True
+        elif key == "grant":
+            edited["task_runtime"]["operations"][0]["targets"][
+                "critique-001-skeptic-001"
+            ] = ["critique-001"]
+        else:
+            edited["task_runtime"]["services"][0]["role"] = "other"
+        write_yaml(config, edited)
+        with pytest.raises(ValueError, match="task binding"):
+            binding.validate_bindings(root)
+        write_yaml(config, original)
+    resources = root / "resources.yaml"
+    data = read_yaml(resources)
+    data["service_providers"]["debate-chat"]["endpoint"] = "https://other.invalid"
+    write_yaml(resources, data)
+    with pytest.raises(ValueError, match="task binding"):
+        deployment.resolve_deployment(root)
+
+
+def test_nested_provider_view_checked_offline() -> None:
+    from heming.service_bindings import ServiceBindings
+
+    class Strict(_ArtifactStorePlugin):
+        def validate_consumer_view(
+            self, service_name, assignment, view, *, effective_endpoint
+        ):
+            if view.get("retention_days") != 7:
+                raise ValueError("invalid retention")
+
+    reg = PluginRegistry()
+    reg.register_service_provider(Strict())
+    set_registry(reg)
+    catalog = {
+        "service_providers": {
+            "store": {"kind": "artifact-store", "endpoint": "https://example.org"}
+        }
+    }
+    cfg = {"services": {"artifacts": {"provider": "store", "provisioning": "managed"}}}
+
+    def check(**params):
+        return ServiceBindings.from_documents(
+            catalog, {**cfg, "extra_services": {"artifacts": params}}
+        )
+
+    assert check(retention_days=7).provider("artifacts").kind == "artifact-store"
+    for params in (
+        {"provider": "other"},
+        {"endpoint": "https://other.org"},
+        {"retention_days": 6},
+    ):
+        with pytest.raises(ValueError):
+            check(**params)
+    with pytest.raises(ValueError):
+        ServiceBindings.from_documents({"service_providers": {}}, cfg)

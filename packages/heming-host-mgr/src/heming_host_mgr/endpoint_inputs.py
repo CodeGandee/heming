@@ -223,6 +223,8 @@ def project_services(
                 "conflicting trust reference",
             )
             item["trust_ref"] = ref
+        require(name not in services, "conflicting provider service name")
+        runtime.setdefault("provider_routes", {})[key] = name
         services[name] = item
     if runtime.get("instantiation"):
         cfg = document(

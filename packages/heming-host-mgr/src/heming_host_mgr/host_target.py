@@ -10,14 +10,19 @@ from typing import Annotated, Any, Literal
 import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
+from heming.accounts import WorkerAccounts
 from heming.campaign.manifest import ModelTransportMode
+from heming.host_resources import ResourceLimit
+from heming.plugins import ExtensionRef
 from heming.python_env import Identifier
 from heming.service_bindings import GatewayAdminEndpoint, ServiceBindings
 
 from .support_inputs import Blocked, Object, checked_path, require
 
 type Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-type Image = Annotated[str, Field(pattern=r"^(?:[\w./:-]+@)?sha256:[0-9a-f]{64}$")]
+type Image = Annotated[
+    str, Field(pattern=r"^(?:[a-zA-Z0-9][a-zA-Z0-9_./:-]*@)?sha256:[0-9a-f]{64}$")
+]
 
 
 class _Strict(BaseModel):
@@ -82,6 +87,16 @@ class _Supervision(_Strict):
     preflight_s: int = Field(default=300, gt=0, le=7200)
 
 
+class TaskImage(_Strict):
+    """Protected task service release, protocol and execution limits."""
+
+    image: Image
+    protocol: str = Field(min_length=1)
+    memory_mb: int = Field(default=512, ge=64, le=1 << 24)
+    cpus: int = Field(default=1, ge=1, le=4096)
+    pids: int = Field(default=128, ge=8, le=1 << 20)
+
+
 class HostTarget(_Strict):
     """Protected physical placement and references selected by the external operator.
 
@@ -99,7 +114,14 @@ class HostTarget(_Strict):
 
     hostname: str
     worker_image: Image | None = None
+    approved_extensions: list[ExtensionRef] = Field(default_factory=list)
+    task_images: dict[str, TaskImage] = Field(default_factory=dict)
+    worker_clients: dict[str, str] = Field(default_factory=dict)
+    operation_grants: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
+    task_provider_grants: dict[str, dict[str, str]] = Field(default_factory=dict)
+    worker_accounts: WorkerAccounts = Field(default_factory=WorkerAccounts)
     host_admin_socket: str | None = None
+    host_resources: list[ResourceLimit] = Field(default_factory=list)
     socks_dir: str | None = None
     slots: dict[Identifier, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)
     role_priorities: dict[Identifier, int] = Field(default_factory=dict)

@@ -17,6 +17,7 @@ from uuid import uuid4
 from heming.campaign import ManifestError, RunManifest
 from heming.mgr.admin_auth import admin_token, read_token_file, verifier
 from heming.mgr.config import StateStoreConfig
+from heming.plugins import EP_CLI_SUPPORT, EP_PROVIDERS
 from heming.support import revision_for
 from heming.support_installation import (
     ENV_PREFIX,
@@ -167,6 +168,23 @@ def _verify_installation(selection: Selection, shared: Path, run: Path) -> None:
         )
 
 
+def _support_extensions(selection: Selection, *, cli: bool) -> list[Object]:
+    """Project only the provider kinds consumed by this private executor."""
+    kinds = {
+        selection.request.services[key].kind for key in selection.settings["_services"]
+    }
+    refs = selection.runtime.get("task_runtime", {}).get("extensions", [])
+    return [
+        ref
+        for ref in refs
+        if not ref.get("members")
+        and (
+            (ref["group"] == EP_PROVIDERS and ref["name"] in kinds)
+            or (cli and ref["group"] == EP_CLI_SUPPORT)
+        )
+    ]
+
+
 def _shared(
     selection: Selection, base: Path, env: dict[str, str], run: Path, generation: int
 ) -> list[Path]:
@@ -222,6 +240,7 @@ def _shared(
             "schema_version": 1,
             "registration_id": reg.name,
             "services": selection.settings["_services"],
+            "extensions": _support_extensions(selection, cli=True),
             "generation": generation,
             "run_dir": str(run),
             "fleet_id": selection.request.fleet_id,
@@ -369,6 +388,8 @@ def _partitions(
             for p in providers
             if p.trust_ref and p.trust_ref != "cccc-ca.pem"
         )
+        for refs in selection.request.extensions.get("task_providers", {}).values():
+            secrets.update(ref["ref"] for ref in refs.values() if ref["route"] in names)
         subset = replace(
             selection,
             settings=config,
@@ -428,6 +449,7 @@ def _remote(selection: Selection, base: Path, run: Path, generation: int) -> lis
             "run_dir": str(run),
             "generation": generation,
             "services": selection.settings["_services"],
+            "extensions": _support_extensions(selection, cli=False),
             "credentials": {
                 k: digest(base / "secrets" / k) for k in selection.credentials
             },
@@ -584,6 +606,7 @@ def _publish(
     instructions = stage_instructions(selection, root) if request.agents else None
     record = {
         "schema_version": 3,
+        "plan_version": "v2",
         "staging_key": staging_key,
         "schedule": selection.schedule,
         "hostname": socket.gethostname(),
@@ -597,6 +620,10 @@ def _publish(
         "generation": generation,
         "host_admin_socket": host_admin,
         "container_receipt": str(container_receipt),
+        "worker_accounts": selection.runtime["worker_accounts"],
+        "task_extensions": selection.runtime.get("task_runtime", {}).get(
+            "extensions", []
+        ),
         "worker_uid": uid,
         "worker_gid": gid,
         "service_uid": SERVICE_UID,
@@ -919,6 +946,23 @@ def _preview(
         "run_id": req.run_id,
         "registration_id": req.registration_id,
         "resource_revision": req.revision,
+        **(
+            {
+                "plan_version": selection.runtime["plan_version"],
+                "roles": [
+                    "agent",
+                    *[s["role"] for s in selection.runtime["task_runtime"]["services"]],
+                ],
+                "task_revision": selection.runtime["task_revision"],
+                "resource_roles": sorted(selection.runtime["resource_bindings"]),
+            }
+            if fleet
+            else {}
+        ),
+        "worker_accounts": selection.runtime["worker_accounts"],
+        "task_extensions": selection.runtime.get("task_runtime", {}).get(
+            "extensions", []
+        ),
         "assignment_revision": assignment,
         "launch_order": fleet.docs["launch"]["launch_order"] if fleet else [],
         "members": members,
@@ -1007,6 +1051,9 @@ def _commit(selection: Selection, run: Path, logs: Path, *, dry_run: bool) -> Ob
     require(_key(selection, logs) == key, "inputs changed during staging")
     if dry_run:
         return plan
+    from .role_plan import check_provider_grants
+
+    check_provider_grants(selection)
     if stamp.exists():
         dep = Deployment.load(run)
         _check_grants(dep, selection)

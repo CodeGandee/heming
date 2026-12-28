@@ -11,3 +11,9 @@
 - Missing evidence blocks dependent actions. Continue independent authorized work.
 
 - For a gateway lookup prompt, run `heming-run-mgr agent reminders` and follow [controls](facilities/controls.md). Never fall back to cached reminder text.
+
+## Organizational requests
+
+Run `heming-run-mgr agent operation list` to check your current access. Read a public result directly when permitted. For mediated publication, use `heming-run-mgr agent operation request report.publish --target TARGET --key KEY --input JSON` with the exact target and fields shown. Keep the key and check `heming-run-mgr agent operation status KEY` after an interruption. An uncertain result requires reconciliation. Keep the original key.
+
+A reminder to wait for review before editing a writable checkout relies on your cooperation. Reminders and chat approvals cannot grant a protected operation.

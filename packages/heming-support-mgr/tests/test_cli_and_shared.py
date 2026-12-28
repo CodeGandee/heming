@@ -7,6 +7,7 @@ import json
 import runpy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import click
@@ -17,7 +18,18 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from heming.commands import mount_cli_plugins
-from heming.plugins import BaseCliPlugin, PluginRegistry, reset_registry, set_registry
+from heming.plugins import (
+    EP_CLI_SUPPORT,
+    EP_PROVIDERS,
+    BaseCliPlugin,
+    BaseServiceProviderPlugin,
+    PluginRegistry,
+    ServiceKindSpec,
+    get_registry,
+    reset_registry,
+    selection,
+    set_registry,
+)
 from heming.providers import activation, engine, observer, session
 from heming.providers.session import (
     Json,
@@ -130,6 +142,123 @@ def test_registration_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         failure.exit_code
         and json.loads(failure.stdout)["error_code"] == "registration_identity"
     )
+
+
+def test_scoped_support_extensions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin CLI and provider releases to one registration, including nested groups."""
+    monkeypatch.setattr(session, "REGISTRATIONS", tmp_path)
+    monkeypatch.setenv("HEMING_INSTALLATION_ID", "shared")
+    _, a = _stage(tmp_path, "A")
+    _, b = _stage(tmp_path, "B")
+    events: list[str] = []
+
+    class DemoCli(BaseCliPlugin):
+        def __init__(self) -> None:
+            super().__init__("demo", "support")
+
+        def register(self, group: click.Group) -> None:
+            run = group.commands["run"]
+            assert isinstance(run, click.Group)
+
+            @run.command("demo")
+            def demo() -> None:
+                assert get_registry().get_service_provider("catalog") is not None
+                click.echo("selected")
+
+    class Catalog(BaseServiceProviderPlugin):
+        def __init__(self) -> None:
+            super().__init__(
+                ServiceKindSpec(
+                    kind="catalog",
+                    service_names=("catalog",),
+                    allowed_schemes=frozenset({"https"}),
+                )
+            )
+
+        def validate_provider_config(self, provider: Any) -> None:
+            super().validate_provider_config(provider)
+            events.append("validate")
+
+    def entry(name: str, plugin: Any) -> SimpleNamespace:
+        def load() -> Any:
+            events.append(name)
+            return plugin
+
+        return SimpleNamespace(
+            name=name, dist=SimpleNamespace(name="demo-test", version="1.0"), load=load
+        )
+
+    def entries(*, group: str) -> list[SimpleNamespace]:
+        return [
+            entry("unselected", None),
+            *{
+                EP_PROVIDERS: [entry("catalog", Catalog)],
+                EP_CLI_SUPPORT: [entry("demo", DemoCli)],
+            }.get(group, []),
+        ]
+
+    monkeypatch.setattr(selection.metadata, "entry_points", entries)
+    pins = [
+        {"group": group, "name": name, "distribution": "demo-test", "version": "1.0"}
+        for group, name in ((EP_PROVIDERS, "catalog"), (EP_CLI_SUPPORT, "demo"))
+    ]
+    path = a.data / "registration.json"
+    mark = json.loads(path.read_bytes())
+    request = json.loads(a.request.read_bytes())
+    request["services"] = {
+        "catalog": {**request["services"]["forgejo"], "kind": "catalog"}
+    }
+    mark["revision"] = request["revision"] = revision_for(request)
+    mark["extensions"] = pins
+    private_write(a.request, json.dumps(request).encode())
+    private_write(path, json.dumps(mark).encode())
+
+    runner = CliRunner()
+    selected = ["--registration", a.registration_id]
+    command = ["run", "demo"]
+    success = runner.invoke(cli.main, [*selected, *command])
+    assert success.exit_code == 0 and success.stdout.strip() == "selected", (
+        success.exception
+    )
+    assert events == ["catalog", "demo", "validate"]
+    events.clear()
+    for args in (command, ["--registration", b.registration_id, *command]):
+        assert runner.invoke(cli.main, args).exit_code
+    assert "demo" not in cli.run.commands and not events
+    result = runner.invoke(cli.main, [*selected, "run", "plan", "--json"])
+    assert result.exit_code == 0, result.stdout
+    assert events == ["catalog", "demo", "validate", "validate"]
+    events.clear()
+    pins[1]["version"] = "2.0"
+    private_write(path, json.dumps(mark).encode())
+    failure = runner.invoke(cli.main, [*selected, "run", "plan", "--json"])
+    assert (
+        failure.exit_code
+        and json.loads(failure.stdout)["error_code"] == "registration_extensions"
+    )
+    assert not events
+    pins[1]["version"] = "1.0"
+    mark["revision"] = "c" * 64
+    private_write(path, json.dumps(mark).encode())
+    assert runner.invoke(cli.main, [*selected, *command]).exit_code and not events
+
+    mark["revision"] = request["revision"]
+    mark["extensions"] = pins[:1]
+    mark["installation_id"] = None
+    private_write(path, json.dumps(mark).encode())
+    remote = Paths(
+        a.data,
+        a.request,
+        a.registration_id,
+        a.run_dir,
+        1,
+        mark["revision"],
+        frozenset({"catalog"}),
+    )
+    assert engine.execute("plan", "run", remote.verified_remote()).outcome == "ok"
+    assert events == ["catalog", "validate", "validate"]
 
 
 def test_registry(tmp_path: Path) -> None:

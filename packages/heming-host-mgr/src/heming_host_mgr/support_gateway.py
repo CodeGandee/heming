@@ -13,8 +13,8 @@ from pathlib import Path
 from heming.support import OPERATOR, Agent
 
 from .deployment import Deployment, save
-from .support_access import WORKER_UID
 from .support_access import grant as grant_access
+from .support_access import worker_uid
 from .support_inputs import (
     Blocked,
     Object,
@@ -203,7 +203,7 @@ def prepare_chat(dep: Deployment, agent: Agent, grant: Object) -> None:
         require(document(path) == selection, "stale CCCC plugin selection")
     else:
         save(path, selection)
-    grant_access(path, dep.record.get("worker_uid", WORKER_UID), 4)
+    grant_access(path, worker_uid(dep, agent.agent_id), 4)
 
 
 _WINDOW = r"""
@@ -319,7 +319,7 @@ def inspect_chat(
     credential = selection["gateway"]["plugins"][instance]["credential_ref"]["file"]
     require(
         run("stat", "-c", "%u:%f:%h", credential).decode().strip()
-        == f"{dep.record.get('worker_uid', WORKER_UID)}:{stat.S_IFREG | 0o600:x}:1"
+        == f"{worker_uid(dep, agent.agent_id)}:{stat.S_IFREG | 0o600:x}:1"
         and run("sha256sum", credential).split()[0]
         == digest(
             checked_path(dep.run / "run-service/config/cccc" / f"{agent.agent_id}.json")

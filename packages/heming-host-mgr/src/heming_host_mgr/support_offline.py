@@ -214,7 +214,9 @@ def post(
     )
     result = _invoke(
         [
-            *worker_launch(target["Id"], probe=supervision["preflight"], stdin=True),
+            *worker_launch(
+                target["Id"], member=worker, probe=supervision["preflight"], stdin=True
+            ),
             "houmao-mgr",
             "--print-json",
             "agents",

@@ -480,9 +480,7 @@ def test_dual_socket_daemon_auth_plugin_routes_and_supervised_workload(
         svc = HemingMgrService(run_dir, cfg, registry=registry)
         svc.start()
         try:
-            agent_client = HemingMgrClient(
-                svc.layout.agent.host_path, token=worker_tok
-            )
+            agent_client = HemingMgrClient(svc.layout.agent.host_path, token=worker_tok)
             admin_client = HemingMgrClient(svc.layout.admin.host_path, token=adm_tok)
             unauth_client = HemingMgrClient(
                 svc.layout.agent.host_path, token="wrong-token"
@@ -752,16 +750,27 @@ def test_notices_journal_web_policy_rules_and_helpers(tmp_path: Path) -> None:
     # Health, Admission, Monitor, and proc parsing
     hp = HealthPolicy(faults_to_red=2, fault_cooldown_seconds=5.0)
     health = ResourceHealth()
-    assert health.record(Incident(key="i1", reason="fault_a", at=10.0, policy="p1"), hp) is True
-    assert health.record(Incident(key="i1", reason="fault_a", at=11.0, policy="p1"), hp) is False
+    assert (
+        health.record(Incident(key="i1", reason="fault_a", at=10.0, policy="p1"), hp)
+        is True
+    )
+    assert (
+        health.record(Incident(key="i1", reason="fault_a", at=11.0, policy="p1"), hp)
+        is False
+    )
     assert health.red is False
     assert health.due(12.0, hp) is False
     assert health.due(16.0, hp) is True
-    assert health.record(Incident(key="i2", reason="fault_b", at=17.0, policy="p1"), hp) is True
+    assert (
+        health.record(Incident(key="i2", reason="fault_b", at=17.0, policy="p1"), hp)
+        is True
+    )
     assert health.red is True
 
     admission = ResourceAdmission(policy=AdmissionPolicy(window_seconds=10.0))
-    avg = admission.window.append(Reading(at=1.0, used_bytes=100.0, utilization_pct=5.0))
+    avg = admission.window.append(
+        Reading(at=1.0, used_bytes=100.0, utilization_pct=5.0)
+    )
     assert avg.used_bytes == 100.0
     admission.reset()
     assert admission.average is None
@@ -770,7 +779,9 @@ def test_notices_journal_web_policy_rules_and_helpers(tmp_path: Path) -> None:
         def discover_resources(self) -> list[tuple[int, str]]:
             return [(0, "R0")]
 
-        def probe_all(self, resource_ids: Sequence[str]) -> dict[str, ResourceTelemetry]:
+        def probe_all(
+            self, resource_ids: Sequence[str]
+        ) -> dict[str, ResourceTelemetry]:
             now_m = time.monotonic()
             return {
                 rid: ResourceTelemetry(
@@ -838,3 +849,355 @@ def test_notices_journal_web_policy_rules_and_helpers(tmp_path: Path) -> None:
     loaded = load_config_file(cfg_file)
     assert loaded["run_id"] == "cfg-run"
     assert loaded["slots"] == {"cpu": 4}
+
+
+def _operation_config(tmp_path: Path, **changes: Any) -> ServeConfig:
+    import os
+
+    token = "private-token"
+    schema = {"type": "object", "additionalProperties": False}
+    operation = {
+        "name": "report.publish",
+        "service": "report",
+        "action": "publish",
+        "access": "mediated",
+        "mutating": True,
+        "targets": {"a": ["primary"]},
+        "input_schema": {**schema, "properties": {"value": {"type": "integer"}}},
+        "result_schema": {
+            **schema,
+            "properties": {"status": {"enum": ["published", "rejected"]}},
+        },
+    }
+    host = {
+        "worker_gid": os.getgid(),
+        "worker_accounts": {
+            "mode": "per-agent",
+            "members": {"a": {"uid": os.getuid()}, "b": {"uid": os.getuid()}},
+        },
+        "registration": "example",
+        "generation": 1,
+        "task_revision": "pin",
+        "task_runtime": {
+            "services": [
+                {
+                    "role": "report",
+                    "image_key": "report",
+                    "protocol": "v1",
+                    "private_port": 443,
+                }
+            ],
+            "operations": [
+                operation,
+                {
+                    **operation,
+                    "name": "system.stop",
+                    "access": "administrator",
+                    "action": "stop",
+                    "targets": {},
+                },
+            ],
+        },
+        "task_clients": {"report": "/private/unused"},
+    }
+    return ServeConfig(
+        agent_tokens={"a": token, "b": "another-token"},
+        run_id="organization-test",
+        host_binding=host,
+        **changes,
+    )
+
+
+def _prepare_operation_manager(root: Path, cfg: ServeConfig) -> HemingMgrService:
+    svc = HemingMgrService(root, cfg, start_background_monitor=False)
+    svc.guidance._verified = True
+    now = time.time()
+    svc.guidance.supervision = lambda: {
+        "healthy": True,
+        "cutoff": now + 60,
+        "authoring": True,
+        "generation": 1,
+    }
+    svc.store.put_documents(
+        {
+            ("guidance", "active"): {
+                "phase": "attached",
+                "members": {"a": {"generation": 1}, "b": {"generation": 1}},
+                "control": {"desired": "active", "epoch": 2, "deadline_utc": now + 60},
+            }
+        },
+        "test-setup",
+    )
+    return svc
+
+
+def test_operations_real_socket_auth_and_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from heming.task_client import TaskClient
+
+    effects = []
+
+    def execute(self, action, **params):
+        effects.append(params)
+        return {"status": "rejected"}
+
+    monkeypatch.setattr(TaskClient, "call", execute)
+    with _short_socks_dir() as socks:
+        cfg = _operation_config(tmp_path, socks_dir=str(socks))
+        svc = _prepare_operation_manager(tmp_path, cfg)
+        svc.start()
+        try:
+            path = svc.layout.agent.host_path
+            worker = HemingMgrClient(path, token=cfg.agent_tokens["a"])
+            other = HemingMgrClient(path, token=cfg.agent_tokens["b"])
+            request = {
+                "name": "report.publish",
+                "target": "primary",
+                "request_key": "request-01",
+                "input": {"value": 1},
+            }
+            url = "/v1/operations/"
+            assert (
+                worker.request("GET", url + "list")[1]["operations"]["report.publish"][
+                    "access"
+                ]
+                == "mediated"
+            )
+            assert (
+                "system.stop"
+                not in worker.request("GET", url + "list")[1]["operations"]
+            )
+            assert (
+                other.request("GET", url + "list")[1]["operations"]["report.publish"][
+                    "access"
+                ]
+                == "unavailable"
+            )
+            for client, overrides in [
+                (HemingMgrClient(path), {}),
+                (other, {}),
+                (worker, {"target": "another"}),
+                (worker, {"name": "system.stop"}),
+                (worker, {"name": "unknown"}),
+                (worker, {"input": {"approval": "admin-operator"}}),
+                (worker, {"input": {"command": "stop"}}),
+                (worker, {"member": "b"}),
+                (
+                    HemingMgrClient(
+                        path,
+                        token=cfg.agent_tokens["a"],
+                        expected_worker=(cfg.run_id, "b"),
+                    ),
+                    {},
+                ),
+                (
+                    HemingMgrClient(
+                        svc.layout.admin.host_path, token=cfg.agent_tokens["a"]
+                    ),
+                    {},
+                ),
+            ]:
+                with pytest.raises(HemingMgrError):
+                    client.request(
+                        "POST", url + "request", body={**request, **overrides}
+                    )
+            assert cfg.host_binding
+            account = cfg.host_binding["worker_accounts"]["members"]["a"]
+            account["uid"] += 1
+            with pytest.raises(HemingMgrError):
+                worker.request("GET", url + "list")
+            account["uid"] -= 1
+            svc.state.set_lifecycle("pause")
+            with pytest.raises(HemingMgrError):
+                worker.request("POST", url + "request", body=request)
+            svc.state.set_lifecycle("resume")
+            assert effects == []
+            reply = worker.request("POST", url + "request", body=request)[1]
+            assert reply["result"] == {"status": "rejected"}
+            assert len(effects) == 1
+            assert set(effects[0]) == {"member", "target", "key", "deadline", "input"}
+            with pytest.raises(HemingMgrError):
+                other.request(
+                    "POST", url + "status", body={"request_key": "request-01"}
+                )
+            svc.store.put_documents(
+                {("guidance", "active"): {"phase": "retired"}}, "retire"
+            )
+            with pytest.raises(HemingMgrError):
+                worker.request("GET", url + "list")
+        finally:
+            svc.stop()
+
+
+def test_operation_journal_and_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from heming.mgr.config import StateStoreConfig
+    from heming.mgr.storage import StorageError
+    from heming.task_client import TaskClient
+
+    records = {}
+    calls = []
+
+    def simulated(self, action, **payload):
+        if action == "lookup":
+            return records[payload["key"]]
+        calls.append(payload)
+        records[payload["key"]] = {"status": "published"}
+        raise TimeoutError
+
+    monkeypatch.setattr(TaskClient, "call", simulated)
+    dsn = os.environ.get("HEMING_DEV_TEST_POSTGRES_DSN_FILE")
+    cfg = _operation_config(
+        tmp_path,
+        state_store=StateStoreConfig("postgresql", Path(dsn))
+        if dsn
+        else StateStoreConfig(),
+    )
+    cfg.run_id = tmp_path.name + str(time.time_ns())
+    svc = _prepare_operation_manager(tmp_path, cfg)
+    request = {
+        "name": "report.publish",
+        "target": "primary",
+        "request_key": "stable",
+        "input": {"value": 101},
+    }
+
+    def invoke(_: int) -> dict[str, Any]:
+        return svc.operations.handle("a", "request", request)
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            assert sorted(r["state"] for r in pool.map(invoke, range(2))) == [
+                "settled",
+                "uncertain",
+            ]
+        assert len(calls) == 1
+        with pytest.raises(StateError, match="conflicting_request"):
+            svc.operations.handle("a", "request", {**request, "input": {"value": 4}})
+        request["request_key"] = "again"
+        assert invoke(0)["state"] == "uncertain"
+        stored = json.dumps(svc.store.documents("organization_operation"))
+        assert "private-token" not in stored and "value" not in stored
+    finally:
+        svc.store.close()
+    svc = _prepare_operation_manager(tmp_path, cfg)
+    try:
+        assert invoke(0)["result"] == {"status": "published"}
+        assert len(calls) == 2
+        request["request_key"] = "new"
+
+        def fail(stage: str) -> None:
+            if stage == "before_commit":
+                raise OSError()
+
+        svc.store._fault = fail
+        with pytest.raises(StorageError):
+            invoke(0)
+        assert len(calls) == 2
+    finally:
+        svc.store.close()
+
+
+def test_cutoff_after_intent_prevents_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from heming.task_client import TaskClient
+
+    svc = _prepare_operation_manager(tmp_path, _operation_config(tmp_path))
+    try:
+        saved = svc.operations._save
+
+        def after_intent(key, row):
+            saved(key, row)
+            if row["state"] == "intent":
+                svc.guidance.supervision = lambda: {"healthy": False}
+
+        monkeypatch.setattr(svc.operations, "_save", after_intent)
+        monkeypatch.setattr(
+            TaskClient, "call", lambda *a, **kw: pytest.fail("late effect")
+        )
+        before = svc.operations.handle("a", "list", {})
+        svc.store.put_documents(
+            {("reminders", "a"): {"text": "Do not publish"}}, "reminder"
+        )
+        assert svc.operations.handle("a", "list", {}) == before
+        request = {
+            "name": "report.publish",
+            "target": "primary",
+            "request_key": "late",
+            "input": {},
+        }
+        with pytest.raises(StateError, match="authoring_closed"):
+            svc.operations.handle("a", "request", request)
+        assert (
+            svc.operations.handle("a", "status", {"request_key": "late"})["state"]
+            == "denied"
+        )
+    finally:
+        svc.store.close()
+
+
+def test_managed_routes_use_selected_members_and_block_local_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    from heming.plugins import EP_MGR_ROUTES
+
+    loads = []
+
+    def points(*, group):
+        return (
+            [
+                SimpleNamespace(
+                    name=name,
+                    dist=SimpleNamespace(name="demo", version="1"),
+                    load=lambda name=name: loads.append(name) or _DummyRoutePlugin(),
+                )
+                for name in ("active", "inactive")
+            ]
+            if group == EP_MGR_ROUTES
+            else []
+        )
+
+    monkeypatch.setattr(metadata, "entry_points", points)
+    with _short_socks_dir() as socks:
+        cfg = _operation_config(tmp_path, socks_dir=str(socks), slots={"local": 1})
+        assert cfg.host_binding
+        cfg.host_binding["task_runtime"]["extensions"] = [
+            {
+                "name": "active",
+                "group": EP_MGR_ROUTES,
+                "distribution": "demo",
+                "version": "1",
+                "members": ["a"],
+            }
+        ]
+        service = _prepare_operation_manager(tmp_path, cfg)
+        service.start()
+        try:
+            a, b = (
+                HemingMgrClient(
+                    service.layout.agent.host_path, token=cfg.agent_tokens[k]
+                )
+                for k in ("a", "b")
+            )
+            assert a.request("GET", "/v1/custom/ping")[1]["caller"] == "a"
+            with pytest.raises(HemingMgrError) as inactive:
+                b.request("GET", "/v1/custom/ping")
+            assert inactive.value.status_code == 404
+            assert loads == ["active"]
+            for body in ({"slots": {"host.claim": 1}}, {"resources": 1}):
+                with pytest.raises(HemingMgrError):
+                    a.request("POST", "/v1/leases", body=body)
+            service.state.set_lifecycle("pause")
+            with pytest.raises(HemingMgrError):
+                a.request("POST", "/v1/leases", body={"slots": {"local": 1}})
+        finally:
+            service.stop()

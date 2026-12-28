@@ -178,6 +178,13 @@ class RunNetwork:
         ):
             raise ValueError("unverified support peer selection")
         self.network_id: str | None = plan.get("network_id")
+        self.roles: Document = plan.get("roles", {})
+        self.role_names = set(plan.get("config", plan).get("roles", {}))
+        if any(peer.alias in self._aliases() for peer in self.peers):
+            raise ValueError("conflicting support alias")
+
+    def _aliases(self) -> set[str]:
+        return {"heming-" + name for name in self.role_names}
 
     def _members(self) -> set[str]:
         (bridge,) = json.loads(self.docker("network", "inspect", self.network))
@@ -198,6 +205,7 @@ class RunNetwork:
             endpoint["NetworkID"] != self.network_id
             or peer.alias not in aliases
             or "support" in aliases
+            or bool(self._aliases() & aliases)
             or any(other.alias in aliases for other in self.peers if other is not peer)
         ):
             raise ValueError("unexpected support alias or bridge")
@@ -269,17 +277,49 @@ class RunNetwork:
     def verify(self, instance: Document | None = None) -> None:
         """Confirm exact membership and routes for the selected generation."""
         members = self._members()
-        if instance is not None:
-            networks = instance["NetworkSettings"]["Networks"]
-            if set(networks) != {self.network} or (
-                instance["State"]["Running"]
-                and (
-                    instance["Id"] not in members
-                    or networks[self.network]["NetworkID"] != self.network_id
-                )
+        if instance is not None and "agent" not in self.roles:
+            raise ValueError("agent outside role inventory")
+        for role, current in self.roles.items():
+            if not current.get("container_id") or current.get("removed"):
+                continue
+            obj = (
+                instance
+                if role == "agent" and instance is not None
+                else inspect_container(current["container_id"])
+            )
+            if not obj or obj["Id"] != current["container_id"]:
+                raise ValueError("missing role identity")
+            labels = obj["Config"]["Labels"]
+            if (
+                labels.get("heming.registration") != self.name
+                or labels.get("heming.role") != role
+                or labels.get("heming.generation") != str(current["generation"])
             ):
-                raise ValueError("unverified run bridge")
-            members.discard(instance["Id"])
+                raise ValueError("foreign role identity")
+            networks = obj["NetworkSettings"]["Networks"]
+            if set(networks) != {self.network}:
+                raise ValueError("unexpected run bridge")
+            endpoint = networks[self.network]
+            if obj["State"]["Running"]:
+                aliases = set(endpoint.get("Aliases") or ())
+                if (
+                    obj["Id"] not in members
+                    or endpoint["NetworkID"] != self.network_id
+                    or self._aliases() & aliases != {"heming-" + role}
+                    or any(p.alias in aliases for p in self.peers)
+                    or not aliases
+                    <= {
+                        "heming-" + role,
+                        obj["Id"],
+                        obj["Id"][:12],
+                        obj.get("Name", "").lstrip("/"),
+                    }
+                    or not endpoint.get("EndpointID")
+                    or current.get("endpoint_id", endpoint["EndpointID"])
+                    != endpoint["EndpointID"]
+                ):
+                    raise ValueError("unverified role endpoint")
+                members.remove(obj["Id"])
         if members != self.active.keys():
             raise ValueError("unexpected run network peer")
         for peer in self.peers:

@@ -17,7 +17,7 @@ from heming.campaign.manifest import (
 from heming.fleet.deployment import FleetDeployment
 from heming.mgr.admin_auth import provision_admin
 from heming.mgr.config import StateStoreConfig, load_config_file
-from heming.plugins import DEFAULT_ROLE_PRIORITIES, get_registry
+from heming.plugins import DEFAULT_ROLE_PRIORITIES
 
 from .endpoint_inputs import _lookup
 from .host_target import HostTarget
@@ -57,11 +57,7 @@ def schedule_for(fleet: FleetDeployment, target: HostTarget) -> Object:
     role_priorities = dict(DEFAULT_ROLE_PRIORITIES)
 
     backend_name = target.resource_backend
-    if backend_name is not None:
-        plugin = get_registry().get_resource_backend(backend_name)
-        require(plugin is not None, f"unknown resource backend {backend_name}")
-        assert plugin is not None
-        role_priorities.update(plugin.role_priorities())
+    require(backend_name is None, "managed resources require host_resources")
     role_priorities.update(target.role_priorities)
 
     slots = dict(target.slots)

@@ -76,7 +76,20 @@ from .resources import (
     ResourceClaimSpec,
     ResourceUnit,
 )
-from .tasks import BaseTaskPlugin, GeneralTaskPlugin, TaskPlugin
+from .selection import managed_registry, using_registry
+from .tasks import (
+    BaseTaskPlugin,
+    ExtensionRef,
+    GeneralTaskPlugin,
+    OperationSpec,
+    ResourceNeed,
+    TaskBindingContext,
+    TaskMember,
+    TaskPlugin,
+    TaskRuntimeSpec,
+    TaskServiceSpec,
+    task_runtime,
+)
 
 __all__ = [
     "ALL_ENTRY_POINT_GROUPS",
@@ -105,6 +118,7 @@ __all__ = [
     "CcccProviderPlugin",
     "CliPlugin",
     "CliTarget",
+    "ExtensionRef",
     "FacilityPlugin",
     "FacilityTopic",
     "GeneralTaskPlugin",
@@ -116,6 +130,7 @@ __all__ = [
     "MgrRoute",
     "MgrRoutePlugin",
     "ObserverProviderPlugin",
+    "OperationSpec",
     "PluginConflictError",
     "PluginError",
     "PluginLoadError",
@@ -126,6 +141,7 @@ __all__ = [
     "ResourceBackendPlugin",
     "ResourceBusyError",
     "ResourceClaimSpec",
+    "ResourceNeed",
     "ResourceUnit",
     "RouteContext",
     "RoutePermissionError",
@@ -134,12 +150,19 @@ __all__ = [
     "ServiceProviderPlugin",
     "SkillFragment",
     "SocketScope",
+    "TaskBindingContext",
+    "TaskMember",
     "TaskPlugin",
+    "TaskRuntimeSpec",
+    "TaskServiceSpec",
     "dispatch_route",
     "get_registry",
     "load_plugins",
+    "managed_registry",
     "match_route",
     "reset_registry",
     "set_registry",
+    "task_runtime",
+    "using_registry",
     "validate_basic_endpoint",
 ]

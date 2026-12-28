@@ -1,0 +1,5 @@
+kind: report
+task_id: team-research
+guidance: guidance.yaml
+spec:
+  mode: competitive

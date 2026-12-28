@@ -800,6 +800,41 @@ def _runtime_artifacts(
     return urls
 
 
+def extension_inventory(
+    directory: Path, plugins: Sequence[str], release: str
+) -> list[dict[str, str]]:
+    """Inspect matched wheel metadata without importing any released code."""
+    pins = []
+    seen = set()
+    for name in sorted(plugins):
+        wheels = list(directory.glob(f"{wheel_distribution_prefix(name)}-*.whl"))
+        if len(wheels) != 1:
+            raise ValueError("missing or ambiguous plugin release")
+        _verify_wheel(wheels[0], name, release, is_plugin=True)
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.optionxform = lambda optionstr: optionstr  # type: ignore[method-assign]
+        with ZipFile(wheels[0]) as archive:
+            for entry in archive.namelist():
+                if entry.endswith(".dist-info/entry_points.txt"):
+                    parser.read_string(archive.read(entry).decode())
+        for group in sorted(parser.sections()):
+            if not group.startswith("heming."):
+                continue
+            for key in sorted(parser[group]):
+                if (group, key) in seen:
+                    raise ValueError("duplicate release extension")
+                seen.add((group, key))
+                pins.append(
+                    {
+                        "distribution": name,
+                        "version": release,
+                        "group": group,
+                        "name": key,
+                    }
+                )
+    return pins
+
+
 def release_wheels(
     destination: Path,
     *,
@@ -897,6 +932,7 @@ def release_wheels(
             "platforms": list(platforms),
             "distributions": [CORE_DISTRIBUTION, *managers],
             "plugins": list(plugin_names),
+            "extensions": extension_inventory(staging, plugin_names, release),
             "pixi_lock_sha256": _sha256_file(lock),
             "wheels": {p.name: _sha256_file(p) for p in sorted(staging.glob("*.whl"))},
         }

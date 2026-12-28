@@ -50,6 +50,8 @@ def _resources(fleet: Row, docs: Rows, identity: Row) -> Row:
     git = config["git"]
     result: Row = {
         **identity,
+        "task_runtime": config["task_runtime"],
+        "task_revision": config["task_revision"],
         "service_bindings_version": bindings.schema_version,
         "services": {
             name: binding.model_dump(mode="json", exclude_none=True)

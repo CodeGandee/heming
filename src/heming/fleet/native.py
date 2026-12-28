@@ -211,8 +211,9 @@ def _check_chat(
     _require(consistent, f"{name}: mismatched CCCC plugin route")
 
 
-def _profile(plan: _Plan, data: _Row, name: str, services: ServiceBindings) -> None:
-    root = plan.project.directory.parent
+def _profile(
+    plan: _Plan, data: _Row, name: str, services: ServiceBindings, root: Path
+) -> None:
     config, resources = data["config"], data["resources"]
     row = data["agents"][name]
     opts = data["launch"]["profiles"][name]
@@ -302,6 +303,8 @@ def _profile(plan: _Plan, data: _Row, name: str, services: ServiceBindings) -> N
             root.parent / "worker-control" / f"operator-{name}.json"
         ),
         "HEMING_RUN_CONTEXT": str(workdir / ".heming/run-context.json"),
+        # The image has immutable addons and a noexec temporary filesystem.
+        "NARB_DISABLE_NATIVE_CACHE": "1",
         "NODE_PATH": "/opt/node-tools/lib/node_modules/@deepseek-ai/dsh/node_modules",
         "PATH": "/opt/node-tools/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin",
         "OMP_NUM_THREADS": "1",
@@ -327,7 +330,7 @@ def _profile(plan: _Plan, data: _Row, name: str, services: ServiceBindings) -> N
     }
 
 
-def _plan(root: Path) -> _Plan:
+def _plan(root: Path, member: str | None = None) -> _Plan:
     data = validate_bindings(root, public_only=True)
     data["system_skills"] = read_yaml(root.parent / "inputs/fleet-spec.yaml")[
         "system_skills"
@@ -340,18 +343,32 @@ def _plan(root: Path) -> _Plan:
         and project.registry == root.parent / "houmao-registry",
         "project and registry must belong to the selected run",
     )
+    if member is not None:
+        _require(
+            member in launch["launch_order"]
+            and Path(member).name == member
+            and member not in {".", ".."},
+            "foreign native member",
+        )
+        private = root.parent / "worker-runtime" / member
+        project = _Project(private / "houmao", private / "houmao-registry")
+        _require(
+            str(project.registry) == os.environ.get("HOUMAO_GLOBAL_REGISTRY_DIR"),
+            "unexpected member registry",
+        )
     for folder in (project.directory, project.registry):
         _require(
             folder.resolve() == folder and (not folder.exists() or folder.is_dir()),
             "invalid or redirected native target",
         )
     _local(root / "provenance" / "manifest.yaml", "generation record")
-    for key, obj in data["resources"]["python_projects"].items():
-        _local(Path(obj["manifest"]), f"python_projects.{key}.manifest")
+    if member is None:
+        for key, obj in data["resources"]["python_projects"].items():
+            _local(Path(obj["manifest"]), f"python_projects.{key}.manifest")
     plan = _Plan(project, config["run_id"], config["fleet_id"])
     services = ServiceBindings.from_documents(data["resources"], config)
-    for name in launch["launch_order"]:
-        _profile(plan, data, name, services)
+    for name in launch["launch_order"] if member is None else [member]:
+        _profile(plan, data, name, services, root)
     return plan
 
 
@@ -693,6 +710,7 @@ def prepare(
     force: bool = False,
     dry_run: bool = False,
     relay_refs: frozenset[str] = frozenset(),
+    member: str | None = None,
 ) -> _Row:
     """Prepare the native project using only bound inputs visible in this run.
 
@@ -713,10 +731,14 @@ def prepare(
         Verified public profiles and specialist names, or a dry-run plan.
     """
     root = root.absolute()
-    plan = _plan(root)
+    plan = _plan(root, member)
+    if member is not None:
+        relay_refs = relay_refs.intersection(plan.credentials)
     _require(relay_refs <= plan.credentials.keys(), "unknown model relay credential")
-    record_file = root / "provenance" / "manifest.yaml"
-    manifest = read_yaml(record_file)
+    record_file = plan.project.directory.parent / "provenance" / "manifest.yaml"
+    manifest = read_yaml(
+        record_file if record_file.exists() else root / "provenance/manifest.yaml"
+    )
     project = plan.project.directory
     exists = project.exists() and any(project.iterdir())
     previous: _Row = {}
@@ -749,7 +771,7 @@ def prepare(
     }
     manifest["prepare"] = record
     write_yaml(record_file, manifest)
-    with TemporaryDirectory(dir=root / "provenance") as temp:
+    with TemporaryDirectory(dir=record_file.parent) as temp:
         _install(plan, Path(temp), set(relay_refs))
     public = _verified(plan, fresh=True)
     record.update(
@@ -775,7 +797,7 @@ def prepare(
     }
 
 
-def inspect_project(root: Path) -> _Row:
+def inspect_project(root: Path, *, member: str | None = None) -> _Row:
     """Inspect a prepared run without reconciling earlier resource choices.
 
     Parameters
@@ -789,8 +811,10 @@ def inspect_project(root: Path) -> _Row:
         Current public profile projections and informational changes.
     """
     root = root.absolute()
-    plan = _plan(root)
-    record = _generation(plan, read_yaml(root / "provenance" / "manifest.yaml"))
+    plan = _plan(root, member)
+    record = _generation(
+        plan, read_yaml(plan.project.directory.parent / "provenance" / "manifest.yaml")
+    )
     _require(
         record.get("state") == "ready" and plan.project.directory.is_dir(),
         "missing or incomplete native preparation",

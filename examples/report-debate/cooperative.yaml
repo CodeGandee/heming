@@ -1,0 +1,5 @@
+kind: report
+task_id: shared-research
+guidance: guidance.yaml
+spec:
+  mode: cooperative

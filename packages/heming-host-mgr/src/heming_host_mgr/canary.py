@@ -14,6 +14,7 @@ from heming.campaign.canary import (
     run_canary_preflight,
 )
 from heming.plugins import PluginRegistry, get_registry
+from heming.plugins.selection import selected
 
 from .containers import Document, Registration, parse_contract
 
@@ -60,6 +61,7 @@ def run_fleet_canary(
             raise CanaryError(
                 "Fleet canary plan run_id does not match production_config"
             )
+        registry = selected(reg.task_runtime.model_dump(mode="json"))
         extra_context.update(
             {
                 "fleet_id": reg.fleet_id,

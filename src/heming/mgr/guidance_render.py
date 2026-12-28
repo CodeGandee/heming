@@ -13,6 +13,8 @@ from heming.mgr.catalog import Collaboration
 from heming.mgr.state import StateError
 from heming.plugins import PluginRegistry, get_registry
 
+from .catalog import command_catalog
+
 type Row = dict[str, Any]
 
 CORE_TOPICS: dict[str, str] = {
@@ -31,7 +33,10 @@ CORE_LIVE_BLOCKS: dict[str, tuple[str, str]] = {
         "Available topics",
         "Choose a topic for current facts and restrictions.",
     ),
-    "communicate": ("Communicate", "Use these contacts and peer channels for this run."),
+    "communicate": (
+        "Communicate",
+        "Use these contacts and peer channels for this run.",
+    ),
     "research": ("Research", "Check local eligibility and limits before a request."),
     "git": ("Git", "Publish only on your own assigned branch."),
 }
@@ -423,7 +428,8 @@ def render(
     dict
         Live block envelope and optional ``harness_topic`` key.
     """
-    active_registry = registry or get_registry()
+    active_registry = (registry or get_registry()).for_member(aid)
+    data = {**data, "catalog": command_catalog(active_registry)}
     topics_map = available_topics(active_registry)
     m = data["members"][aid]
     task = data["task"]

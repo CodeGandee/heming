@@ -13,7 +13,7 @@ from heming.campaign import uds_request, validate_release_assessment_dir
 from heming.campaign.operator_proofs import OperatorProofError, verify_proofs
 from heming.mgr.admin_auth import admin_token
 from heming.mgr.web_policy import PROVIDERS
-from heming.plugins import get_registry
+from heming.plugins.selection import selected
 from heming.support import Agent, Receipt
 from heming.support_installation import ENV_PREFIX
 
@@ -539,6 +539,7 @@ def _manager_idle(dep: Deployment, deadline: float) -> None:
             status["run_id"] == dep.request.run_id
             and not status["leases"]
             and status["queue_depth"] == 0
+            and status.get("unresolved_operations") == 0
             and not any(slot["in_use"] for slot in status["slots"].values())
             and status.get("stale") is False,
             "manager still busy",
@@ -559,6 +560,8 @@ def _cutoff(dep: Deployment, deadline: float) -> Object:
                     "--no-trunc",
                     "--filter",
                     "label=heming.registration=" + dep.request.registration_id,
+                    "--filter",
+                    "label=heming.role=agent",
                 ],
                 deadline,
             )
@@ -649,7 +652,7 @@ def _stop(dep: Deployment, deadline: float) -> Object:
     proof = checked_path(
         (
             dep.manager_socket("admin").parent
-            if dep.record.get("host_admin_socket")
+            if dep.record.get("container_receipt")
             else dep.run
         )
         / "manager-stop.json"
@@ -710,6 +713,12 @@ def _down(dep: Deployment, deadline: float, evidence: Path) -> Object:
     )
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    def confirm_closeout() -> None:
+        if dep.request.agents:
+            from .containers import save as save_proof
+
+            save_proof(checked_path(dep.run / "run-service" / "closeout.json"), state)
+
     def persist() -> None:
         pending = marker.with_name(".close-" + uuid4().hex)
         save(pending, state)
@@ -741,12 +750,34 @@ def _down(dep: Deployment, deadline: float, evidence: Path) -> Object:
             digest(checked_path(result["closeout"])) == result["sha256"],
             "closeout receipt changed",
         )
+        confirm_closeout()
         return dict(result)
 
     if "registration_retirement" not in state:
         cutoff = _cutoff(dep, deadline)
         _manager_idle(dep, deadline)
-        hook_findings = get_registry().run_audit_hooks(
+        if dep.request.agents and "task_drain" not in state:
+            from .role_lifecycle import operate
+
+            deployment = operate(
+                "drain",
+                checked_path(dep.record["container_receipt"]),
+                attachment_generation(dep.record),
+                plan=None,
+                role=None,
+                support=None,
+                deadline=deadline,
+            )
+            require(deployment["drained"], "pending task receipts")
+            state["task_drain"] = {
+                name: {"generation": role["generation"], "settled": role.get("drained")}
+                for name, role in deployment["roles"].items()
+                if name != "agent"
+            }
+            persist()
+        hook_findings = selected(
+            {"extensions": dep.record.get("task_extensions", [])}
+        ).run_audit_hooks(
             "closeout",
             {
                 "run_id": dep.request.run_id,
@@ -811,6 +842,7 @@ def _down(dep: Deployment, deadline: float, evidence: Path) -> Object:
     require(document(checked_path(output)) == audit, "conflicting closeout")
     state["result"] = {"closeout": str(output), "sha256": digest(output)}
     persist()
+    confirm_closeout()
     return dict(state["result"])
 
 

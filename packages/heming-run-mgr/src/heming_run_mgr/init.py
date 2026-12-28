@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import click
 
+from heming.accounts import worker_uids
 from heming.mgr.config import load_config_file
 from heming.mgr.sockets import operator_acl
 from heming.mgr.web_blacklist import inspect_blacklist
@@ -38,6 +39,8 @@ from .control import (
     listen,
     peer,
     request,
+    verify_account_maps,
+    worker_identity,
 )
 from .websearch import PrivateCommand
 from .websearch_handoff import FD_ENV, decode, descriptor, snapshot
@@ -83,7 +86,7 @@ def _all_pids() -> Iterable[int]:
     return (int(name) for name in os.listdir("/proc") if name.isdigit())
 
 
-def _worker(pid: int, uid: int) -> tuple[int, int] | None:
+def _worker(pid: int, uids: frozenset[int]) -> tuple[int, int] | None:
     root = Path("/proc") / str(pid)
     try:
         stat_fields = (root / "stat").read_text().rsplit(")", 1)[1].split()
@@ -94,36 +97,59 @@ def _worker(pid: int, uid: int) -> tuple[int, int] | None:
             for line in (root / "status").read_text().splitlines()
             if line.startswith("Uid:")
         ).split()[1:]
-        if len(ids) != 4 or set(ids) != {str(uid)}:
+        if len(ids) != 4 or len(set(ids)) != 1 or int(ids[0]) not in uids:
             return None
         return int(stat_fields[19]), int(stat_fields[11]) + int(stat_fields[12])
     except (ProcessLookupError, FileNotFoundError):
         return None
 
 
+def _pidfd_call(name: str, *args: int | None) -> int:
+    """Use glibc's PID handles on Python builds lacking the optional bindings."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    function = getattr(libc, name, None)
+    if function is None:
+        raise PermissionError("PID handles are unavailable")
+    value: int = function(*args)
+    if value < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return value
+
+
 class WorkerScope:
-    """Find all living processes of the dedicated worker UID in this PID namespace.
+    """Find all living processes of any bound worker in this PID namespace.
 
     Parameters
     ----------
     enumerate_pids
         Supply the local namespace for inspection.
     uid
-        Effective worker identity. The installed init fixes this at 20002.
+        Default shared account UID.
+    uids
+        All authorized worker UIDs for an isolated deployment.
     """
 
     def __init__(
-        self, enumerate_pids: Callable[[], Iterable[int]] = _all_pids, uid: int = WORKER
+        self,
+        enumerate_pids: Callable[[], Iterable[int]] = _all_pids,
+        uid: int = WORKER,
+        *,
+        uids: set[int] | None = None,
     ) -> None:
         self.enumerate_pids = enumerate_pids
-        self.uid = uid
+        self.uids = frozenset({uid} if uids is None else uids)
+        if not self.uids or {0, SERVICE}.intersection(self.uids):
+            raise ValueError("Invalid worker census")
 
     def scan(self) -> dict[int, tuple[int, int]]:
         """Include detached children and reparented worker daemons."""
         return {
             pid: identity
             for pid in self.enumerate_pids()
-            if (identity := _worker(pid, self.uid)) is not None
+            if (identity := _worker(pid, self.uids)) is not None
         }
 
     def signal(self, pid: int, ticks: int, sig: int) -> bool:
@@ -131,12 +157,19 @@ class WorkerScope:
         if pid <= 1 or pid == os.getpid() or sig not in _SIGNALS.values():
             raise ValueError("Invalid worker target")
         try:
-            fd = os.pidfd_open(pid)
+            fd = (
+                os.pidfd_open(pid)
+                if hasattr(os, "pidfd_open")
+                else _pidfd_call("pidfd_open", pid, 0)
+            )
             try:
-                current = _worker(pid, self.uid)
+                current = _worker(pid, self.uids)
                 if current is None or current[0] != ticks:
                     return False
-                signal.pidfd_send_signal(fd, sig)
+                if hasattr(signal, "pidfd_send_signal"):
+                    signal.pidfd_send_signal(fd, sig)
+                else:
+                    _pidfd_call("pidfd_send_signal", fd, sig, None, 0)
                 return True
             finally:
                 os.close(fd)
@@ -164,10 +197,17 @@ def _verify(scope: WorkerScope) -> None:
         or scope.scan()
     ):
         raise PermissionError("Run init requires an isolated, empty worker scope")
+    for uid in scope.uids:
+        _probe_scope(scope, uid)
+
+
+def _probe_scope(scope: WorkerScope, uid: int) -> None:
+    import pwd
+
     probe = subprocess.Popen(
         ["/bin/sleep", "3"],
-        user=WORKER,
-        group=WORKER,
+        user=uid,
+        group=pwd.getpwuid(uid).pw_gid,
         extra_groups=[],
         env={"PATH": _PATH},
         start_new_session=True,
@@ -286,10 +326,19 @@ def _install_chat(config: Message) -> None:
         or not stat.S_ISDIR(owner.st_mode)
         or directory.resolve(strict=True) != directory
         or owner.st_uid in (WORKER, SERVICE)
-        or owner.st_mode & 0o022
+        or owner.st_mode & 0o002
+        or (
+            owner.st_mode & 0o020
+            and (
+                not config.get("worker_accounts", {}).get("members")
+                or os.getxattr(directory, "system.posix_acl_access")
+                != operator_acl(7, dict.fromkeys(worker_uids(config), 1))
+            )
+        )
     ):
         raise PermissionError("Unsafe CCCC destination")
     for aid in workers:
+        account = worker_identity(config, {"member": aid})
         target = directory / (identifier(aid) + ".json")
         raw = _chat_bytes(_CHAT_INPUT / target.name, owner.st_uid, 0o600)
         grant = json.loads(raw)
@@ -321,7 +370,7 @@ def _install_chat(config: Message) -> None:
         ):
             raise PermissionError("Foreign CCCC grant")
         if target.exists() or target.is_symlink():
-            if _chat_bytes(target, WORKER, 0o600, len(raw)) != raw:
+            if _chat_bytes(target, account["uid"], 0o600, len(raw)) != raw:
                 raise PermissionError("Changed CCCC grant")
             continue
         pending = directory / (".pending-" + os.urandom(16).hex())
@@ -331,7 +380,7 @@ def _install_chat(config: Message) -> None:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(raw)
                 stream.flush()
-                os.fchown(stream.fileno(), WORKER, WORKER)
+                os.fchown(stream.fileno(), account["uid"], account["gid"])
             pending.replace(target)
         finally:
             pending.unlink(missing_ok=True)
@@ -394,7 +443,7 @@ class RunInit:
 
             ServiceProvider(kind="cccc", endpoint=config["chat_endpoint"])
         self._proxy_environment: dict[str, str] | None = None
-        self.scope = WorkerScope()
+        self.scope = WorkerScope(uids=worker_uids({**config, "worker_uid": WORKER}))
         self.services: dict[str, subprocess.Popen[bytes]] = {}
         self.workers: dict[int, tuple[subprocess.Popen[bytes], socket.socket]] = {}
         self.failures: dict[str, int] = {}
@@ -512,19 +561,22 @@ class RunInit:
                     raise PermissionError
             elif not state["authoring"] or state["cutoff"] <= now:
                 raise PermissionError
+        account = worker_identity(self.config, payload)
         command = payload["argv"]
         if (
             not isinstance(command, list)
             or not command
             or not all(isinstance(arg, str) for arg in command)
-            or not Path(payload["cwd"]).is_absolute()
+            or not Path(account["cwd"]).is_absolute()
         ):
             raise ValueError("Invalid launch")
         env = {
             "PATH": _PATH,
-            "HOME": "/home/heming-worker",
-            "USER": "heming-worker",
             **self.config["worker_environment"],
+            "USER": account["name"],
+            "LOGNAME": account["name"],
+            "HOME": account["home"],
+            "HOUMAO_GLOBAL_REGISTRY_DIR": account["registry"],
         }
         for item in payload["env"]:
             key, separator, value = item.partition("=")
@@ -532,6 +584,8 @@ class RunInit:
                 not separator
                 or not key.isidentifier()
                 or key in _PRIVATE_ENV
+                or key
+                in {"HOME", "USER", "LOGNAME", "UID", "GID", "EUID", "GROUPS", "PWD"}
                 or (key == "HOUMAO_GLOBAL_REGISTRY_DIR" and value != env[key])
             ):
                 raise ValueError("Invalid worker setting")
@@ -545,12 +599,12 @@ class RunInit:
                 "-c",
                 'cd "$1" || exit 126; shift; exec "$@"',
                 "worker",
-                payload["cwd"],
+                account["cwd"],
                 *command,
             ],
-            user=WORKER,
-            group=WORKER,
-            extra_groups=[],
+            user=account["uid"],
+            group=account["gid"],
+            extra_groups=account["groups"],
             cwd="/",
             env=env,
             umask=0o077,
@@ -622,9 +676,12 @@ class RunInit:
 
     def run(self) -> None:
         """Reap adopted children and recover services without a host fallback."""
+        verify_account_maps(self.config)
         _verify(self.scope)
         extra_files = tuple(
-            str(item) for item in self.config.get("service_files", ()) if isinstance(item, str)
+            str(item)
+            for item in self.config.get("service_files", ())
+            if isinstance(item, str)
         )
         for name in ("manager.json", "manager.dsn", *extra_files):
             source = Path("/opt/heming/config/private") / name
@@ -655,6 +712,10 @@ class RunInit:
                         if isinstance(binding, dict) and "generation" in binding:
                             binding["provider_generation"] = binding["generation"]
                             binding["generation"] = self.config["generation"]
+                            if "resource_attachment" in binding:
+                                binding["resource_attachment"]["generation"] = binding[
+                                    "generation"
+                                ]
                         raw = canonical(material).encode()
                     output.write(raw)
                     os.fchown(output.fileno(), SERVICE, SERVICE)
@@ -701,18 +762,32 @@ def websearch_environment() -> None:
 
 
 @click.command("launch")
-@click.option("--cwd", default="/home/heming-worker")
+@click.option("--member", help="Bound instance ID. Required in per-agent mode.")
+@click.option("--cwd")
 @click.option("--env", multiple=True)
 @click.option("--probe", is_flag=True)
 @click.argument("argv", nargs=-1, required=True, type=click.UNPROCESSED)
-def launch(cwd: str, env: tuple[str, ...], probe: bool, argv: tuple[str, ...]) -> None:
+def launch(
+    member: str | None,
+    cwd: str | None,
+    env: tuple[str, ...],
+    probe: bool,
+    argv: tuple[str, ...],
+) -> None:
     """Start a worker command under the run's gated launcher."""
     try:
         if os.geteuid() != 0:
             raise PermissionError
         result = request(
             INIT_SOCKET,
-            {"action": "launch", "cwd": cwd, "env": env, "probe": probe, "argv": argv},
+            {
+                "action": "launch",
+                "member": member,
+                "cwd": cwd,
+                "env": env,
+                "probe": probe,
+                "argv": argv,
+            },
             stdio=True,
         )
         code = int(result["exit"])

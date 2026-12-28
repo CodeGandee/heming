@@ -6,7 +6,12 @@ tag=${2:-heming-agent-base:local}
 cd "$(dirname "$0")/../.."
 test -f "$release/release.json"
 version=$(python3 dockers/heming-support/houmao_tool.py resolve)
-docker buildx build --load --platform linux/amd64 --target base \
+platform=${3:-linux/amd64}
+case "$platform" in
+    linux/amd64|linux/arm64) ;;
+    *) echo "Unsupported image platform $platform" >&2; exit 2 ;;
+esac
+docker buildx build --load --platform "$platform" --target base \
     --build-arg BASE_IMAGE \
     --build-arg PIXI_IMAGE --build-arg UV_IMAGE \
     --build-arg NODE_VERSION \
