@@ -1,0 +1,5 @@
+mode: hard_deadline
+wall_time_s: ${host.default_reserved_s}
+grace_s: 2
+ranked: true
+allow_amendment: false

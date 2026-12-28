@@ -1,0 +1,5 @@
+mode: cooperative
+wall_time_s: 3600
+grace_s: 0
+ranked: false
+allow_amendment: false

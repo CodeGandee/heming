@@ -1,0 +1,4 @@
+kind: docker
+guard_manager: system
+cgroup_root: null
+docker_socket: null

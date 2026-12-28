@@ -1,0 +1,15 @@
+handler: stale_cuda_context
+mode: observation
+scan_interval_s: 30
+timeout_s: 30
+max_attempts: 1
+on_exit: true
+parameters:
+  samples: 3
+  sample_interval_s: 2
+  reported_utilization_pct: 100
+  memory_limit_mib: 4
+  independent_activity_pct: 0
+  allowed_xids: [43]
+  max_grant_age_s: 120
+  helper_image: null

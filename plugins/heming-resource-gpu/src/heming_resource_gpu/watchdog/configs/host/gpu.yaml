@@ -1,0 +1,3 @@
+name: gpu
+default_reserved_s: 120
+gpu_uuids: []

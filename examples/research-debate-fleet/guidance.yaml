@@ -1,0 +1,16 @@
+schema_version: 1
+task:
+  objectives:
+    - Investigate the assigned open-ended research question from multiple perspectives.
+    - Cross-check all empirical claims using reproducible pure-CPU scripts and primary references.
+    - Produce a shared synthesis report that records both consensus findings and unresolved trade-offs.
+  constraints:
+    allows:
+      - Open cross-team discussion via chat and email.
+      - Managed web research for public technical literature.
+      - Pure-CPU Python analysis scripts inside your assigned Pixi environment.
+    forbids:
+      - Unverified citations or fabricated quantitative results.
+      - Direct pushes to protected repository branches.
+  reminders:
+    - Check peer updates and engage constructively with active counterexamples.

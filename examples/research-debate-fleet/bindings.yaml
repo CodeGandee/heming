@@ -1,0 +1,56 @@
+space: /srv/heming-example
+run_id: debate-example
+services:
+  git:
+    provider: research-repo
+    provisioning: existing
+    grants_ref: research-repo-access
+  chat:
+    provider: debate-chat
+    provisioning: managed
+  email:
+    provider: debate-mail
+    provisioning: managed
+email_domain: debate.example.invalid
+resources:
+  service_providers:
+    research-repo:
+      kind: git
+      endpoint: https://git.example.invalid/org/research-notes.git
+    debate-chat:
+      kind: cccc
+      endpoint: https://chat.example.invalid
+    debate-mail:
+      kind: jmap
+      endpoint: https://mail.example.invalid
+  python_projects:
+    worker:
+      template: cpu-base
+  python_environments:
+    cpu:
+      project: worker
+      environment: default
+  model_providers:
+    primary-llm:
+      protocol: openai-compatible
+      base_url: https://inference.example.invalid/v1
+      credential_ref: primary-llm-key
+  models:
+    reasoner:
+      provider: primary-llm
+      model_id: example/reasoner-model
+      context_window: 131072
+  execution_profiles:
+    standard-cpu:
+      tool: dsh
+      mode: web
+      model: reasoner
+      reasoning_effort: high
+      max_output_tokens: 16384
+      capabilities:
+        - python
+        - websearch
+assignments:
+  defaults:
+    execution: standard-cpu
+    python_environment: cpu

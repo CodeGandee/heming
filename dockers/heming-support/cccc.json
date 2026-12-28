@@ -1,0 +1,8 @@
+{
+  "version": "0.4.85",
+  "source_revision": "e18ce4ec257686f8cc64dd433abcceb3d5b05c81",
+  "url": "https://github.com/ChesterRa/cccc/releases/download/v0.4.85/cccc-v0.4.85-x86_64-unknown-linux-gnu.tar.gz",
+  "archive_sha256": "31f5c7b0a31b0ba47c94f9db1cc12ac9745bcd3dfc53bd4775d96329717e1e54",
+  "member": "cccc-v0.4.85-x86_64-unknown-linux-gnu/cccc",
+  "binary_sha256": "e1a02d08b44cf4652b4143e2358c6f6e2cf41ddcee3b178a4db6ffbbf04fd636"
+}

@@ -1,0 +1,50 @@
+name: ${HEMING_PROJECT_NAME:?}
+x-bind: &bind
+  type: bind
+  bind:
+    create_host_path: false
+services:
+  support:
+    image: ${HEMING_IMAGE:?}
+    pull_policy: never
+    read_only: true
+    stop_grace_period: 60s
+    tmpfs:
+      - /run:exec,mode=0755
+      - /tmp:exec,mode=1777
+    environment:
+      S6_KEEP_ENV: "1"
+      HEMING_PROJECT_NAME: "${HEMING_PROJECT_NAME:?}"
+      HEMING_INSTALLATION_ID: "${HEMING_INSTALLATION_ID:?}"
+      HEMING_INSTALLATION_DIR: "${HEMING_INSTALLATION_DIR:?}"
+      HEMING_IMAGE: "${HEMING_IMAGE:?}"
+      HEMING_SETUP_SECONDS: "${HEMING_SETUP_SECONDS:?}"
+      HEMING_SOURCE_DIR: "${HEMING_SOURCE_DIR:?}"
+      HEMING_CONFIG_DIR: "${HEMING_CONFIG_DIR:?}"
+      HEMING_WHEELS_DIR: "${HEMING_WHEELS_DIR:?}"
+      HEMING_LOGS_DIR: "${HEMING_LOGS_DIR:?}"
+      HEMING_ENABLE_FORGEJO: "${HEMING_ENABLE_FORGEJO:?}"
+      HEMING_ENABLE_CCCC: "${HEMING_ENABLE_CCCC:?}"
+      HEMING_ENABLE_STALWART: "${HEMING_ENABLE_STALWART:?}"
+      HEMING_ENABLE_OBSERVER: "${HEMING_ENABLE_OBSERVER:?}"
+    volumes:
+      - { <<: *bind, source: "${HEMING_CONFIG_DIR:?}", target: /etc/heming/config, read_only: true }
+      - { <<: *bind, source: "${HEMING_SOURCE_DIR:?}", target: /opt/heming/extensions, read_only: true }
+      - { <<: *bind, source: "${HEMING_WHEELS_DIR:?}", target: /opt/heming/wheels, read_only: true }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/admin-env", target: /opt/heming/admin-env }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/env-mgr", target: /var/lib/heming/env-mgr }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/registrations", target: /var/lib/heming/registrations }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/worker-routes", target: /var/lib/heming/worker-routes, read_only: true }
+      - { <<: *bind, source: "${HEMING_LOGS_DIR:?}", target: /var/log/heming }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/data/postgres", target: /var/lib/heming/postgres }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/data/forgejo", target: /var/lib/heming/forgejo }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/data/stalwart", target: /var/lib/heming/stalwart }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/data/cccc", target: /var/lib/heming/cccc }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/data/observer", target: /var/lib/heming/observer }
+      - { <<: *bind, source: "${HEMING_INSTALLATION_DIR:?}/support/postgres-route", target: /var/lib/heming/postgres-route }
+    healthcheck:
+      test: ["CMD", "heming-support-mgr", "ready"]
+      start_period: ${HEMING_SETUP_SECONDS:?}s
+      interval: 3s
+      timeout: 10s
+      retries: 3

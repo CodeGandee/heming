@@ -1,0 +1,24 @@
+# CPU-only image inspection fixture. Registered runs use the external
+# generation-checked launcher and dedicated network, storage, and allocation.
+name: heming-agent-${HEMING_AGENT_ID:-dev}
+services:
+  agent:
+    image: ${HEMING_RUN_IMAGE:?supply a matched run image built by build.sh}
+    platform: linux/amd64
+    network_mode: none
+    user: "20002:20002"
+    working_dir: /workspace
+    entrypoint: []
+    command: ["python3", "-I", "/opt/heming/inventory.py", "worker"]
+    environment:
+      HOME: /home/heming-worker
+      HOUMAO_GLOBAL_REGISTRY_DIR: /workspace/.runtime/houmao-registry
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: ${HEMING_PIXI_WORKSPACE:?select one disposable worker Pixi root}
+        target: /workspace
+        bind:
+          create_host_path: false

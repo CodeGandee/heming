@@ -1,0 +1,59 @@
+kind: FleetSpec
+version: 1
+fleet_id: research-debate
+infrastructure_version: 0.1.0
+system_skills:
+  - heming-agent-harness
+services:
+  git:
+    provider: git
+    repositories:
+      research-notes:
+        default_branch: main
+        protected_branches:
+          - main
+        branch_policy: per-instance
+  chat:
+    provider: cccc
+    groups:
+      plenary:
+        members: all
+      critique-desk:
+        members:
+          classes:
+            - reviewer
+  email:
+    enabled: true
+    provider: jmap
+    members: all
+  websearch:
+    enabled: true
+communication:
+  topology: open-fleet
+  cross_team:
+    enabled: true
+    discovery: full
+    channels:
+      - chat
+      - email
+operator:
+  name: admin-operator
+  replies_by_default: false
+  acknowledgement_by_default: false
+instructions:
+  workspace_guide: shared/AGENTS.md
+  reminder_interval_seconds: 60
+task:
+  kind: general
+  task_id: open-research-debate
+  guidance: guidance.yaml
+  spec:
+    format: collaborative-synthesis
+    requires_gpu: false
+teams:
+  investigation:
+    definition: teams/investigation/team.yaml
+    count: 1
+  critique:
+    definition: teams/critique/team.yaml
+    count: 1

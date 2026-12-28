@@ -1,0 +1,35 @@
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
+
+[project]
+name = "heming-resource-gpu"
+version = "0.1.0"
+description = "Optional Layer 2 GPU pool, lease, CUDA watchdog, and profiling capability plugin for Heming"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "heming==0.1.0",
+    "click>=8.3,<9",
+    "pydantic>=2.10,<3",
+    "pyyaml>=6,<7",
+    "omegaconf>=2.3.1,<3",
+    "hydra-core>=1.3.8,<1.4",
+]
+
+[project.entry-points."heming.resources"]
+gpu = "heming_resource_gpu.plugin:GpuResourceBackendPlugin"
+
+[project.entry-points."heming.facilities"]
+gpu = "heming_resource_gpu.plugin:GpuFacilityPlugin"
+
+[project.entry-points."heming.cli.host"]
+gpu = "heming_resource_gpu.plugin:GpuHostCliPlugin"
+
+[project.entry-points."heming.cli.run"]
+gpu = "heming_resource_gpu.plugin:GpuRunCliPlugin"
+
+[project.entry-points."heming.mgr.routes"]
+gpu = "heming_resource_gpu.plugin:GpuMgrRoutePlugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/heming_resource_gpu"]

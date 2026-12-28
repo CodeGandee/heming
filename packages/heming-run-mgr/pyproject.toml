@@ -1,0 +1,19 @@
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
+
+[project]
+name = "heming-run-mgr"
+version = "0.1.0"
+description = "Manage Heming run services and worker runtime tools"
+requires-python = ">=3.12,<3.13"
+dependencies = ["heming==0.1.0", "click>=8.1,<9", "pydantic>=2.10,<3"]
+
+[project.scripts]
+heming-run-mgr = "heming_run_mgr.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/heming_run_mgr"]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3,<4"]

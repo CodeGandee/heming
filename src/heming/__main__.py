@@ -1,4 +1,4 @@
-"""Minimal module entrypoint for verifying the installed `heming` package."""
+"""Minimal module entrypoint for verifying the installed ``heming`` package."""
 
 from __future__ import annotations
 

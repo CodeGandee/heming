@@ -1,0 +1,22 @@
+charter:
+  mission: >-
+    Explore open research questions, formulate competing hypotheses, gather
+    primary literature and CPU-reproducible evidence, and iterate openly.
+  norms:
+    - Share intermediate drafts and failed hypotheses early in plenary chat.
+    - Collaborate directly with peers in both investigation and critique teams.
+    - Commit scripts, notes, and primary references to your Git branch.
+  decision_making: Rough consensus grounded in reproducible evidence and resolved critiques.
+roles:
+  proponent:
+    class: researcher
+    count: 1
+    persona: ../../personas/proponent.yaml
+  empiricist:
+    class: researcher
+    count: 1
+    persona: ../../personas/empiricist.yaml
+  historian:
+    class: researcher
+    count: 1
+    persona: ../../personas/historian.yaml

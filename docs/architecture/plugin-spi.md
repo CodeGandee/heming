@@ -1,0 +1,198 @@
+# Heming Plugin SPI Reference
+
+`heming` discovers extensions through standard Python `importlib.metadata.entry_points` groups and exposes six typed Service Provider Interfaces (SPIs) under `heming.plugins`. Core `heming` operates cleanly with zero external plugins installed by pre-registering the built-in `general` task plugin and the five built-in service providers (`git`, `cccc`, `jmap`, `observer`, and `postgresql`).
+
+## Entry-Point Groups
+
+External packages advertise plugins in their `pyproject.toml` under `[project.entry-points."<group>"]`. Each entry point may reference either a concrete plugin instance, a plugin class with a zero-argument constructor, or a zero-argument factory callable returning a plugin instance.
+
+| SPI Protocol | Entry-Point Group | Constant | Purpose |
+| --- | --- | --- | --- |
+| `TaskPlugin` | `heming.tasks` | `EP_TASKS` | Task kind validation, freeze/bind transforms, and `RunPolicy.extensions` validation |
+| `ServiceProviderPlugin` | `heming.providers` | `EP_PROVIDERS` | Service kind endpoint/assignment validation, support metadata, and provider lifecycle |
+| `FacilityPlugin` | `heming.facilities` | `EP_FACILITIES` | Worker guidance topics, command catalog templates, and `heming-agent-harness` fragments |
+| `ResourceBackendPlugin` | `heming.resources` | `EP_RESOURCES` | Pluggable exclusive hardware/resource leases and custom lease priority roles |
+| `CliPlugin` | `heming.cli.fleet`, `heming.cli.run`, `heming.cli.host`, `heming.cli.support` | `EP_CLI_FLEET`, `EP_CLI_RUN`, `EP_CLI_HOST`, `EP_CLI_SUPPORT` | Click command/subgroup registration and public error diagnostics |
+| `MgrRoutePlugin` | `heming.mgr.routes` | `EP_MGR_ROUTES` | Scoped HTTP-over-UDS routes mounted on the `heming-run-mgr` daemon |
+| `LifecycleAuditHook` | `heming.hooks` | `EP_HOOKS` | Domain qualification, canary, release-gate, and closeout audit hooks |
+
+## Registry Lifecycle
+
+```text
+  get_registry(load_entrypoints=True)
+        |
+        +--> Creates PluginRegistry(include_builtins=True)
+        |      - Registers GeneralTaskPlugin(kind="general")
+        |      - Registers Git, Cccc, Jmap, Observer, Postgresql providers
+        |
+        +--> Scans importlib.metadata.entry_points(group=...)
+               - Sorted deterministically by entry-point name
+               - Instantiates class/factory or uses instance directly
+               - Runtime-checks Protocol compliance (PluginLoadError on mismatch)
+               - Rejects duplicate keys (PluginConflictError unless replace=True)
+```
+
+Key helpers in `heming.plugins`:
+
+- `get_registry(*, load_entrypoints: bool = True) -> PluginRegistry`: Returns the process-wide singleton registry.
+- `load_plugins(groups: Iterable[str] | None = None, *, replace: bool = False) -> PluginRegistry`: Loads a specific subset of entry-point groups into the global registry.
+- `set_registry(registry: PluginRegistry) -> None` and `reset_registry() -> None`: Support isolated dependency injection in unit and integration tests.
+
+---
+
+## SPI 1: `TaskPlugin` (`heming.tasks`)
+
+`TaskPlugin` allows domain extensions to introduce new `FleetSpec.task.kind` values and corresponding `RunPolicy.extensions` sections without modifying core fleet schemas.
+
+- **Protocol**: `heming.plugins.TaskPlugin` (convenience base: `BaseTaskPlugin`)
+- **Built-in**: `GeneralTaskPlugin` (`kind = "general"`, `policy_section = None`)
+- **Properties**:
+  - `kind: str` — unique task kind identifier.
+  - `policy_section: str | None` — optional key owned under `RunPolicy.extensions`.
+- **Methods**:
+  - `validate_task(task_spec, *, services=None) -> dict[str, Any]` — validate editable `task.spec` fields and optionally cross-check declared fleet services.
+  - `freeze_task(task_spec, *, source_root=None, files=None) -> dict[str, Any]` — convert editable task data into an immutable frozen specification (for example pinning digests or stripping operator-local paths).
+  - `bind_task(frozen_spec, *, bindings=None) -> dict[str, Any]` — validate and produce bound task metadata for `run-service/config.yaml`.
+  - `validate_policy(policy) -> dict[str, Any]` — validate `RunPolicy.extensions[policy_section]`.
+  - `policy_schema() -> dict[str, Any] | None` — optional JSON Schema fragment for tooling and documentation.
+
+---
+
+## SPI 2: `ServiceProviderPlugin` (`heming.providers`)
+
+`ServiceProviderPlugin` governs both offline service-binding validation (`heming.service_bindings`) and online provider reconciliation (`heming.providers`, `heming.support`, and `heming.support_installation`).
+
+- **Protocol**: `heming.plugins.ServiceProviderPlugin` (convenience base: `BaseServiceProviderPlugin`)
+- **Built-ins** (auto-registered in `PluginRegistry`):
+  - `GitProviderPlugin` (`kind="git"`, logical names `("git", "forgejo")`, internal port `13000`, client port `3000`)
+  - `CcccProviderPlugin` (`kind="cccc"`, logical names `("chat", "cccc")`, internal port `18849`, client port `8849`, HTTPS + loopback relay)
+  - `JmapProviderPlugin` (`kind="jmap"`, logical names `("email", "stalwart")`, internal port `10080`, client port `8080`)
+  - `ObserverProviderPlugin` (`kind="observer"`, logical names `("model_observer", "observer")`, internal port `18002`, client port `8002`, `configured=True`)
+  - `PostgresqlProviderPlugin` (`kind="postgresql"`, logical names `("database", "postgres", "postgresql")`, supports `socket_dir` and `database`/`credential_ref`)
+- **Static Specification (`ServiceKindSpec`)**: Declares `kind`, `service_names`, `allowed_schemes`, `allows_socket_dir`, `requires_https`, `supports_relay`, `supports_repository`, `supports_groups`, `supports_database`, `support_service_name`, `internal_port`, `client_port`, `configured`, `requires_postgres`, and `worker_route_names`.
+- **Methods**:
+  - `validate_endpoint(url) -> str` — validate a credential-free URL (may delegate to `validate_basic_endpoint`).
+  - `validate_provider_config(provider) -> None` — validate `ServiceProvider` fields (`endpoint`, `socket_dir`, `trust_ref`, `relay`, `extra`).
+  - `validate_assignment(service_name, assignment, provider) -> None` — validate `ServiceAssignment` rules.
+  - `validate_consumer_view(service_name, assignment, view, *, effective_endpoint) -> None` — validate derived consumer blocks in `run-service/config.yaml`.
+  - `preflight(session, agents) -> None`, `reconcile(session, agents, files) -> None`, `verify(session, agents, files) -> None`, `export(session, agents, files) -> dict[str, Any]`, `retire(session, agent=None) -> None` — provider lifecycle hooks invoked by `heming-support-mgr`.
+
+---
+
+## SPI 3: `FacilityPlugin` (`heming.facilities`)
+
+`FacilityPlugin` dynamically extends worker discovery topics, command catalog templates, and `heming-agent-harness` system-skill pages. Core ships built-in collaboration and research facilities (`controls`, `python`, `git`, `communicate`, `research`); plugins contribute specialized facilities such as hardware execution, profiling, or domain submission.
+
+- **Protocol**: `heming.plugins.FacilityPlugin` (convenience base: `BaseFacilityPlugin`)
+- **Models**:
+  - `FacilityTopic(name, title, summary, required_origins=(), requires_branch=False, requires_channels=False)`
+  - `SkillFragment(relative_path, content, facility_summary="")`
+- **Methods**:
+  - `topics() -> Sequence[FacilityTopic]` — topics added to worker guidance validation and rendering.
+  - `command_templates() -> Mapping[str, list[str]]` — argv templates merged into the run manager command catalog.
+  - `skill_fragments() -> Sequence[SkillFragment]` — Markdown files merged into `heming-agent-harness`.
+  - `validate_member_fields(member, *, phase) -> None` — validate plugin-specific extension keys in published member guidance.
+  - `render_topic(topic, context) -> str | None` — optional custom Markdown renderer for a contributed topic.
+
+---
+
+## SPI 4: `ResourceBackendPlugin` (`heming.resources`)
+
+`ResourceBackendPlugin` connects exclusive hardware or compute pools (such as accelerators or dedicated execution nodes) to the `heming-run-mgr` lease scheduler without putting hardware-specific code into Layer 1.
+
+- **Protocol**: `heming.plugins.ResourceBackendPlugin` (convenience base: `BaseResourceBackendPlugin`)
+- **Core Role Priority Defaults (`DEFAULT_ROLE_PRIORITIES`)**: `{"admin": 100, "service": 80, "worker": 50, "agent": 50}`. Plugins add specialized roles via `role_priorities()`, and operator configuration overrides take highest precedence via `PluginRegistry.role_priorities(overrides=...)`.
+- **Models**:
+  - `ResourceUnit(unit_id, kind, index=None, status="IDLE", lease_id=None, holder=None, role=None, fences={}, metadata={})`
+  - `ResourceClaimSpec(lease_id, holder, role, count=0, requested_ids=(), eligible_ids=None, exclude_ids=frozenset(), options={})`
+  - `ResourceAllocation(kind, unit_ids, env_vars={}, metadata={})` — `env_vars` are injected into supervised child workloads.
+- **Methods**:
+  - `role_priorities() -> Mapping[str, int]`
+  - `discover() -> Sequence[ResourceUnit]`
+  - `claim(request) -> ResourceAllocation`
+  - `release(lease_id, allocation, *, reason="released") -> dict[str, Any]`
+  - `fence(unit_id, owner, reason) -> None` and `unfence(unit_id, owner) -> None`
+  - `status() -> dict[str, Any]`
+  - `on_deadline(lease_id, allocation) -> dict[str, Any]` — backend settlement hook invoked on lease or window deadline expiry.
+  - `close() -> None`
+
+---
+
+## SPI 5: `CliPlugin` (`heming.cli.*`) & `MgrRoutePlugin` (`heming.mgr.routes`)
+
+### `CliPlugin`
+
+Mounts Click commands and subgroups onto `heming-fleet-mgr`, `heming-run-mgr`, `heming-host-mgr`, or `heming-support-mgr`, and registers sanitized public error explanations for `heming.commands.ManagerGroup`.
+
+- **Protocol**: `heming.plugins.CliPlugin` (convenience base: `BaseCliPlugin`)
+- **Properties**: `name: str`, `target: Literal["fleet", "run", "host", "support"]`
+- **Methods**:
+  - `register(group: click.Group) -> None` — attach Click commands to the manager root group.
+  - `error_diagnostics() -> Mapping[str, str]` — map public error codes to safe remediation hints.
+- **Mounting**: Manager CLIs invoke `heming.commands.mount_cli_plugins(group, target)`.
+
+### `MgrRoutePlugin`
+
+Mounts HTTP-over-UDS endpoints onto `heming-run-mgr serve` while preserving strict `agent.sock` vs `admin.sock` isolation.
+
+- **Protocol**: `heming.plugins.MgrRoutePlugin`
+- **Models**:
+  - `MgrRoute(method, path_pattern, scopes, handler, strict_json=False)` — `scopes` must be a non-empty subset of `{"agent", "admin"}`.
+  - `RouteContext(method, path, query, params, scope, caller, headers, body, service)`
+  - `RouteResponse(status_code=200, payload={}, retry_after=None)`
+- **Dispatch Helpers**:
+  - `match_route(routes, method, path) -> tuple[MgrRoute, dict[str, str]] | None` — matches exact paths and `{param}` segments while rejecting `.`, `..`, or encoded slashes.
+  - `dispatch_route(route, context) -> RouteResponse` — checks `context.scope in route.scopes` fail-closed (raising `RoutePermissionError` otherwise) before calling `route.handler(context)`.
+
+---
+
+## SPI 6: `LifecycleAuditHook` (`heming.hooks`)
+
+`LifecycleAuditHook` integrates domain verification into the four operational lifecycle checkpoints: `qualification`, `canary`, `release_gate`, and `closeout`.
+
+- **Protocol**: `heming.plugins.LifecycleAuditHook` (convenience base: `BaseLifecycleAuditHook`)
+- **Models**:
+  - `AuditCheckSpec(check_id, guide, section, description, required=True)` — stable semantic release-gate check definitions merged into `heming.campaign.release_gate`.
+  - `AuditFinding(hook_name, stage, check_id, passed, detail, data={})` — JSON-serializable stage verdict.
+- **Methods**:
+  - `release_gate_checks() -> Sequence[AuditCheckSpec]`
+  - `run_qualification(context) -> Sequence[AuditFinding]`
+  - `run_canary(context) -> Sequence[AuditFinding]`
+  - `run_release_gate(context) -> Sequence[AuditFinding]`
+  - `run_closeout(context) -> Sequence[AuditFinding]`
+
+---
+
+## Packaging an External Plugin
+
+An external Layer 2 or Layer 3 distribution declares its entry points in `pyproject.toml`:
+
+```toml
+[project]
+name = "heming-example-extension"
+version = "0.1.0"
+dependencies = ["heming>=0.1.0,<0.2"]
+
+[project.entry-points."heming.tasks"]
+benchmark = "heming_example.task:BenchmarkTaskPlugin"
+
+[project.entry-points."heming.providers"]
+scoring_api = "heming_example.provider:ScoringApiProviderPlugin"
+
+[project.entry-points."heming.facilities"]
+benchmark = "heming_example.facility:BenchmarkFacilityPlugin"
+
+[project.entry-points."heming.resources"]
+accelerator = "heming_example.resource:AcceleratorBackendPlugin"
+
+[project.entry-points."heming.cli.run"]
+benchmark = "heming_example.cli:BenchmarkRunCliPlugin"
+
+[project.entry-points."heming.mgr.routes"]
+accelerator = "heming_example.routes:AcceleratorRoutePlugin"
+
+[project.entry-points."heming.hooks"]
+benchmark = "heming_example.hooks:BenchmarkAuditHook"
+```
+
+When installed into the same Python environment as `heming`, `get_registry()` discovers and validates each plugin automatically without requiring any edits to core `heming` source code.

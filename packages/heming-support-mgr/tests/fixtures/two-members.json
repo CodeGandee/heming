@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "fleet_id": "research",
+  "run_id": "run-1",
+  "services": {
+    "forgejo": {
+      "mode": "provision",
+      "owner": "run",
+      "endpoint": "http://support:3000",
+      "repository": "project"
+    },
+    "cccc": {
+      "mode": "provision",
+      "owner": "run",
+      "endpoint": "http://127.0.0.1:8849",
+      "groups": {
+        "pair": "pair-title"
+      }
+    }
+  },
+  "agents": [
+    {
+      "agent_id": "a",
+      "worker_dir": "/work/a",
+      "chat_group": "pair",
+      "git_account": "a",
+      "branch": "agents/a",
+      "persona_name": "Ada",
+      "persona_summary": "Explores designs and hypotheses.",
+      "role": "researcher",
+      "team": "pair"
+    },
+    {
+      "agent_id": "b",
+      "worker_dir": "/work/b",
+      "chat_group": "pair",
+      "git_account": "b",
+      "branch": "agents/b",
+      "persona_name": "Ben",
+      "persona_summary": "Reviews implementations and invariants.",
+      "role": "reviewer",
+      "team": "pair"
+    }
+  ],
+  "seed": {
+    "path": "/etc/heming/config/seed.bundle",
+    "commit": "dddddddddddddddddddddddddddddddddddddddd",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "revision": "0000000000000000000000000000000000000000000000000000000000000000",
+  "registration_id": "4fe6663f853de5dd330b8b88"
+}

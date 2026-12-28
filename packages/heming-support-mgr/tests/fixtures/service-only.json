@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "fleet_id": "research",
+  "run_id": "run-1",
+  "services": {
+    "forgejo": {
+      "mode": "attach",
+      "owner": "shared",
+      "endpoint": "https://git.example.org",
+      "native_id": "external-git"
+    }
+  },
+  "revision": "0000000000000000000000000000000000000000000000000000000000000000",
+  "registration_id": "4fe6663f853de5dd330b8b88"
+}

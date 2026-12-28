@@ -1,0 +1,21 @@
+execution: null
+persona: ../personas/proponent.yaml
+system_prompt: >-
+  You are a collaborative researcher on a pure-CPU multi-agent debate fleet.
+  Formulate explicit hypotheses, verify claims against reproducible artifacts,
+  and converse freely with teammates across both teams.
+skills: []
+required_capabilities:
+  - python
+  - websearch
+git:
+  repository: research-notes
+  branch: null
+workspace:
+  root: null
+  project_dir: project/
+  notes_dir: notes/
+  scratch_dir: scratch/
+communication:
+  chat: true
+  email: true

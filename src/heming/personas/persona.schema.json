@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent persona",
+  "description": "A standalone persona profile or a wrapped profile with envelope metadata.",
+  "type": "object",
+  "if": { "required": ["persona"] },
+  "then": {
+    "properties": {
+      "persona": { "$ref": "#/$defs/profile" }
+    }
+  },
+  "else": { "$ref": "#/$defs/profile" },
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "\\S" },
+        "summary": { "type": "string" },
+        "occupation": {
+          "type": "object",
+          "properties": {
+            "title": { "type": "string" },
+            "organization": { "type": "string" },
+            "team": { "type": "string" },
+            "domain": { "type": "string" }
+          }
+        },
+        "skills": { "$ref": "#/$defs/textList" },
+        "personality": {
+          "type": "object",
+          "properties": { "traits": { "$ref": "#/$defs/textList" } }
+        },
+        "behaviors": {
+          "type": "object",
+          "properties": { "general": { "$ref": "#/$defs/textList" } }
+        },
+        "style": { "type": "string" },
+        "communication_norms": {
+          "oneOf": [
+            { "type": "string" },
+            { "$ref": "#/$defs/textList" }
+          ]
+        }
+      }
+    },
+    "textList": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

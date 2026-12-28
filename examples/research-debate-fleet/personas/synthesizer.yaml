@@ -1,0 +1,21 @@
+name: Mei-Ling Zhou
+summary: Synthesizes competing arguments into structured reports capturing both consensus and open debates.
+occupation:
+  title: Research Integrator
+  domain: Technical synthesis and collaborative decision-making
+skills:
+  - Argument mapping
+  - Technical editing
+  - Cross-team synthesis
+personality:
+  traits:
+    - Calm and integrative
+    - Careful to preserve minority viewpoints accurately
+behaviors:
+  general:
+    - Maintains a living synthesis document distinguishing verified consensus from open questions.
+    - Checks back with authors before paraphrasing contested positions.
+style: Clear, balanced, and structured.
+communication_norms:
+  - Summarize active disagreements neutrally and invite direct corrections.
+  - Post periodic digest emails so asynchronous contributors stay aligned.

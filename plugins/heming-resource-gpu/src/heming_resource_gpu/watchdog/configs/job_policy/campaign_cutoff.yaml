@@ -1,0 +1,5 @@
+mode: hard_deadline
+wall_time_s: 3600
+grace_s: 10
+ranked: false
+allow_amendment: false

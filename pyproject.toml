@@ -9,13 +9,65 @@ description = "Collaboration infrastructure for self-organizing fleets of divers
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "pyyaml>=6,<7",
+    "jinja2>=3.1,<4",
+    "pydantic>=2.10,<3",
+    "omegaconf>=2.3.1,<3",
+    "hydra-core>=1.3.8,<1.4",
+    "packaging>=24,<27",
+    "jsonschema>=4.23,<5",
+    "click>=8.3,<9",
+    "sqlalchemy>=2,<3",
+    "python-socks>=2.8,<3",
+    "tomli-w>=1.2,<2",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3,<4"]
+dev = [
+    "pytest>=8.3,<10",
+    "pytest-xdist>=3.6,<4",
+    "ruff>=0.15,<1",
+    "mypy>=2,<3",
+    "types-jsonschema>=4.23,<5",
+]
 
 [project.urls]
 Repository = "https://github.com/CodeGandee/heming"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/heming"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "heming",
+    "heming_fleet_mgr",
+    "heming_run_mgr",
+    "heming_support_mgr",
+    "heming_host_mgr",
+    "heming_resource_gpu",
+]
+
+[tool.mypy]
+python_version = "3.12"
+explicit_package_bases = true
+mypy_path = [
+    "src",
+    "packages/heming-fleet-mgr/src",
+    "packages/heming-host-mgr/src",
+    "packages/heming-run-mgr/src",
+    "packages/heming-support-mgr/src",
+    "plugins/heming-resource-gpu/src",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests/unit", "tests/integration", "packages"]
+python_files = ["test_*.py"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
@@ -26,6 +78,23 @@ python = "3.12.*"
 
 [tool.pixi.pypi-dependencies]
 heming = { path = ".", editable = true }
+heming-fleet-mgr = { path = "packages/heming-fleet-mgr", editable = true }
+heming-host-mgr = { path = "packages/heming-host-mgr", editable = true }
+heming-run-mgr = { path = "packages/heming-run-mgr", editable = true }
+heming-support-mgr = { path = "packages/heming-support-mgr", editable = true }
+
+[tool.pixi.feature.gpu.pypi-dependencies]
+heming-resource-gpu = { path = "plugins/heming-resource-gpu", editable = true }
+
+[tool.pixi.environments]
+default = { features = ["dev", "postgres"], solve-group = "default" }
+gpu = { features = ["dev", "postgres", "gpu"], solve-group = "default" }
 
 [tool.pixi.tasks]
 version = "python -m heming"
+test-unit = "python -m pytest tests/unit"
+test-packages = "python -m pytest packages/heming-fleet-mgr/tests packages/heming-host-mgr/tests packages/heming-run-mgr/tests packages/heming-support-mgr/tests"
+test-gpu-plugin = "python -m pytest plugins/heming-resource-gpu/tests"
+test = "python -m pytest"
+lint = "ruff check src packages tests scripts"
+typecheck = "mypy src packages/*/src scripts"

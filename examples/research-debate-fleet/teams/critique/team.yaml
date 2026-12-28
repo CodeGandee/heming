@@ -1,0 +1,18 @@
+charter:
+  mission: >-
+    Stress-test hypotheses, surface hidden assumptions and counterexamples, and
+    synthesize balanced conclusions across the whole fleet.
+  norms:
+    - Accompany major objections with concrete counterexamples or falsification tests.
+    - Distinguish settled findings from genuine open disagreements.
+    - Engage teammates directly without waiting for formal handoff gates.
+  decision_making: Explicit documentation of verified consensus and unresolved trade-offs.
+roles:
+  skeptic:
+    class: reviewer
+    count: 1
+    persona: ../../personas/skeptic.yaml
+  synthesizer:
+    class: reviewer
+    count: 1
+    persona: ../../personas/synthesizer.yaml
