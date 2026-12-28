@@ -95,7 +95,7 @@ During authoring, `heming-fleet-mgr` separates portable definitions from deploym
 
 ## Security & Trust Boundaries
 
-`heming` enforces strict privilege separation between host operators, trusted run services, and autonomous workers:
+The current deployment separates the host operator, trusted run services and workers. All agents in the [base image](../../dockers/heming-agent-base/README.md) share the unprivileged `heming-worker` account. This separates workers from trusted services but gives agents sharing a UID no OS-level privacy from each other.
 
 ```text
 +---------------------------------------------------------------------------+
@@ -133,6 +133,25 @@ During authoring, `heming-fleet-mgr` separates portable definitions from deploym
   - Runtime paths: `/etc/heming/`, `/run/heming/`, `/opt/heming/`, `/var/lib/heming/`, `/var/log/heming/`, and `.heming/`.
   - Runtime accounts: `heming-service` (trusted daemon/services) and `heming-worker` (unprivileged agents).
   - Environment variables: `HEMING_*` for operational runtime configuration (`HEMING_INSTALLATION_ID`, `HEMING_PROJECT_NAME`, etc.) and `HEMING_DEV_*` for repository-local development overrides in `env.example`.
+
+### Per-agent Linux accounts
+
+**Design requirement, implementation pending.** Heming must support a distinct unprivileged Linux account for each agent instance within one run container. Linux ownership and permissions form the primary local boundary. Authentication, organizational policy and service authorization build on that boundary. Runs that choose a shared account retain the limitations above.
+
+When a deployment selects per-agent accounts, the following rules apply.
+
+- Bind each instance to a distinct UID, its groups and its home in the protected deployment plan. Launch and supervise the agent and its descendants under that account. Keep `heming-service` separate.
+- Protect homes, session files, workspaces, credentials and private sockets from other agents. Use explicit group permissions or access control lists for shared resources. Keep executable dependencies protected from writes by agents outside the intended trust boundary.
+- On `agent.sock`, verify the peer UID against the authenticated member's binding before authorizing member operations. Direct provider access still requires the appropriate service grants.
+- Verify the effective identities and private and shared access at launch and on recovery. If per-agent accounts are required, a missing or conflicting binding blocks work. Never silently fall back to the shared account.
+
+### The organization facade
+
+**Design requirement, implementation pending.** The trusted `heming-run-mgr` service acts as the organization's administrator. For a critical operation, an agent sends a request using its own credentials on `agent.sock`. The facade verifies the caller, applies organizational policy and decides whether to deny the request, act within its authority or refer the request to the responsible authority. The external operator retains container control.
+
+In both account models, Linux permissions keep privileged resources, credentials and `admin.sock` out of worker access. For a critical operation, workers must have no independent way to exercise the same privilege. Ordinary direct calls to providers remain available under their own grants.
+
+If the worker account can perform an action directly, compliance with an organizational instruction to refrain from it is voluntary. Express the rule in the agent's prompt or context. For example, a worker can be asked to wait for review before editing a writable file. Publishing that edit to a directory writable only by the facade requires a separate request and decision.
 
 ## Core Module Dependency Map
 
