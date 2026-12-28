@@ -197,6 +197,19 @@ def _mount_pair(value: tuple[str, bool] | list[Any]) -> tuple[str, bool]:
     return value[0], value[1]
 
 
+def _capabilities_match(host: Document, role: str) -> bool:
+    """Docker may prefix individual additions with CAP_ during inspection."""
+    if host.get("CapDrop") != ["ALL"]:
+        return False
+    added = host.get("CapAdd")
+    if added is None:
+        return role != "agent"
+    if not isinstance(added, list) or not all(isinstance(name, str) for name in added):
+        return False
+    expected = set(CAPABILITIES) if role == "agent" else set()
+    return {name.removeprefix("CAP_") for name in added} == expected
+
+
 def validate_container(
     obj: Document,
     reg: Registration,
@@ -243,9 +256,7 @@ def validate_container(
         or host.get("NanoCpus") != plan.cpus * 10**9
         or host.get("PidsLimit") != plan.pids
         or host.get("Tmpfs") != run_tmpfs(reg, role)
-        or set(host.get("CapDrop") or []) != {"ALL"}
-        or set(host.get("CapAdd") or [])
-        != (set(CAPABILITIES) if role == "agent" else set())
+        or not _capabilities_match(host, role)
         or any(
             host.get(k)
             for k in (

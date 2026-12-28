@@ -294,7 +294,12 @@ class _Docker:
                     "ReadonlyRootfs": True,
                     "Privileged": False,
                     "SecurityOpt": ["no-new-privileges"],
-                    "CapAdd": list(c.CAPABILITIES) if role == "agent" else [],
+                    "CapAdd": sorted(
+                        "CAP_" + args[i + 1]
+                        for i, flag in enumerate(args)
+                        if flag == "--cap-add"
+                    )
+                    or None,
                     "CapDrop": ["ALL"],
                     "Memory": plan.memory_mb * 1024 * 1024,
                     "NanoCpus": plan.cpus * 10**9,
@@ -349,6 +354,39 @@ class _Docker:
             self.live.pop(args[1])
             return ""
         raise AssertionError(args)
+
+
+def test_exact_role_capabilities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accept Docker's capability spelling while rejecting privilege drift."""
+    spec = _spec(tmp_path)
+    docker = _Docker(monkeypatch, spec)
+    reg = c.Registration.model_validate(spec["config"])
+    for role in ("agent", "archive"):
+        cid = docker.run(*c.create_args(reg, REG, 1, role=role))
+        obj = docker.live[cid]
+        host = obj["HostConfig"]
+        c.validate_container(obj, reg, REG, 1, role=role)
+        expected = (
+            ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "KILL"]
+            if role == "agent"
+            else []
+        )
+        host["CapAdd"] = expected
+        c.validate_container(obj, reg, REG, 1, role=role)
+        for unexpected in ([*expected, "CAP_NET_ADMIN"], [*expected, None], {}):
+            host["CapAdd"] = unexpected
+            with pytest.raises(ValueError, match="hardening"):
+                c.validate_container(obj, reg, REG, 1, role=role)
+        if role == "agent":
+            for invalid in (expected[1:], ["CAP_CAP_SETUID", *expected[1:]]):
+                host["CapAdd"] = invalid
+                with pytest.raises(ValueError, match="hardening"):
+                    c.validate_container(obj, reg, REG, 1, role=role)
+        host.update(CapAdd=expected, CapDrop=[])
+        with pytest.raises(ValueError, match="hardening"):
+            c.validate_container(obj, reg, REG, 1, role=role)
 
 
 def test_role_receipt_retry_and_network(
