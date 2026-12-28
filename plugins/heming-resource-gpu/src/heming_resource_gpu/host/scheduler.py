@@ -1306,6 +1306,7 @@ class Pool:
                         fingerprint(payload),
                         ClaimRequest(
                             holder=RESERVED_ROLE,
+                            gpus=1,
                             role=RESERVED_ROLE,
                             expected_hardware=tuple(raw["expected_hardware"])
                             if raw.get("expected_hardware")

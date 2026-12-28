@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -151,5 +152,129 @@ def test_generic_provider_excludes_native_writer_and_recovers() -> None:
             )
             assert provider.released("run1", limit)
             assert resource_call(server.admin, "retire", **scope)["retired"]
+        finally:
+            server.close()
+
+
+def test_reserved_job_claim_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the real scoped job scheduler with one simulated device."""
+    from heming_resource_gpu.host.jobs import read, write
+    from heming_resource_gpu.host.profiles import ExecutionProfile
+
+    def guard(directory: Path) -> None:
+        """Simulate a guard with no workload to stop on cancellation."""
+        row = read(directory)
+        if row["closing"] == "cancel":
+            row.update(
+                status="failed",
+                clock_restored=True,
+                execution_closed=True,
+                finished_at=time.time(),
+                failure_kind="cancelled",
+            )
+            write(directory / "session.json", row)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        root = Path(directory)
+        exchange = root / "exchange"
+        exchange.mkdir()
+        state = root / "provider"
+        provider = GpuHostProvider(state, {"simulate_gpus": 1, "exclusive_host": True})
+        server = ResourceServer(state, runtime=_Runtime(), provider=provider)
+        server.start()
+        try:
+            admin = provider.authority.sockets / "admin.sock"
+            inventory = PoolClient(admin)
+            gpu = provider.authority.provider.discover_gpus()[0][1]
+            inventory.call("add", uuids=[gpu])
+            host = HostClient(admin, "run1", 0)
+            profile = ExecutionProfile.from_dict(
+                {
+                    "version": 1,
+                    "image": "sha256:" + "a" * 64,
+                    "entrypoint": "/bin/task",
+                    "purposes": ["render"],
+                    "phases": ["public"],
+                    "timeout_s": 60,
+                    "inputs": ["input.json"],
+                    "outputs": ["output.json"],
+                }
+            )
+            host.call(
+                "register",
+                version="v1",
+                fleet_id="fleet",
+                run_id="run1",
+                service_uid=os.getuid() or 20003,
+                worker_uid=20002,
+                image="sha256:" + "a" * 64,
+                network="fleet-run1",
+                exchange=str(exchange),
+                mounts={"/run/heming/exchange": [str(exchange), False]},
+                profiles={"task": profile.to_dict()},
+            )
+            selected = {
+                "version": "v1",
+                "uuids": [gpu],
+                "pins": {gpu: {"role": "reserved"}},
+            }
+            receipt = host.call(
+                "bind", **BindRequest.select(selected, inventory.call("status"))
+            )
+            assert receipt["visible"] == []
+            scope = {"registration": "run1", "role": "renderer"}
+            limit = ResourceLimit(
+                pool=receipt["allocation_id"],
+                kind="gpu",
+                quantity=1,
+                role="renderer",
+                purpose="render",
+            )
+            resource_call(
+                server.admin, "register", limits=[limit.model_dump()], **scope
+            )
+            resource_call(
+                server.admin,
+                "attach",
+                generation=1,
+                service_uid=os.getuid(),
+                container_id="a" * 64,
+                **scope,
+            )
+            path = socket_dir(server.admin, "run1", "renderer") / "host.sock"
+            client = HostClient(path, "run1", 1, role="renderer", purpose="render")
+            pool = provider.authority.pools["run1"]
+            monkeypatch.setattr(pool.jobs, "arm", guard)
+            for _ in range(100):
+                if provider.available("run1", limit):
+                    break
+                time.sleep(0.05)
+            assert provider.available("run1", limit) == 1
+            payload: Document = {
+                "profile": "task",
+                "profile_digest": profile.digest,
+                "purpose": "render",
+                "attempt": 1,
+                "timeout_s": 60,
+                "wait_s": 0,
+            }
+            opened = client.call("job.open", job_id="frame1", **payload)
+            assert opened["gpu_uuid"] == gpu
+            assert opened["lease_id"] == "reserved-" + opened["session_id"]
+            retry = client.call("job.open", job_id="frame1", **payload)
+            assert retry["lease_id"] == opened["lease_id"]
+            with pytest.raises(HostError, match="busy"):
+                client.call("job.open", job_id="frame2", **payload)
+            assert len(host.call("status")["physical"]["leases"]) == 1
+            lease = pool.state.get_lease(
+                opened["lease_id"], caller_id="reserved", from_admin=True
+            )
+            assert lease["slots"] == {"reserved_slots": 1}
+            assert lease["gpu_uuids"] == [gpu]
+            assert (
+                client.call("job.cancel", session_id=opened["session_id"])["status"]
+                == "failed"
+            )
+            assert host.call("status")["physical"]["leases"] == []
         finally:
             server.close()
