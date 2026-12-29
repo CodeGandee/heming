@@ -97,6 +97,16 @@ class TaskImage(_Strict):
     pids: int = Field(default=128, ge=8, le=1 << 20)
 
 
+class ResourcePlacement(_Strict):
+    """Sealed role capacity and optional worker device view derived by the host adapter."""
+
+    version: Literal[1]
+    kind: Identifier
+    quantity: PositiveInt
+    permissions: dict[Identifier, bool] = Field(default_factory=dict)
+    device_ids: list[Identifier] = Field(default_factory=list)
+
+
 class HostTarget(_Strict):
     """Protected physical placement and references selected by the external operator.
 
@@ -121,6 +131,9 @@ class HostTarget(_Strict):
     task_provider_grants: dict[str, dict[str, str]] = Field(default_factory=dict)
     worker_accounts: WorkerAccounts = Field(default_factory=WorkerAccounts)
     host_admin_socket: str | None = None
+    resource_placements: dict[Identifier, ResourcePlacement] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     host_resources: list[ResourceLimit] = Field(default_factory=list)
     socks_dir: str | None = None
     slots: dict[Identifier, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)

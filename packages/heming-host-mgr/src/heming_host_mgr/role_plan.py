@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from heming.mgr.sockets import operator_acl
 from heming.plugins.tasks import TaskRuntimeSpec
 
-from .host_target import HostTarget, Image
+from .host_target import HostTarget, Image, ResourcePlacement
 from .support_inputs import Object, Selection, checked_path, digest, document, require
 
 type Role = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,54}$")]
@@ -136,20 +136,46 @@ def check_roles(
                 TASK_PATH in plan.mounts and plan.mounts[TASK_PATH][1],
                 "missing task client",
             )
+        needs = [r for r in task.resources if r.role == name]
+        raw = (plan.resource or {}).get("placement")
+        placement = ResourcePlacement.model_validate(raw) if raw else None
+        if placement:
+            require(
+                any(r.kind == placement.kind and r.sizing != "fixed" for r in needs),
+                "unexpected placement",
+            )
+            ids = placement.device_ids
+            require(
+                not ids
+                or (
+                    name == "agent" and len(set(ids)) == len(ids) == placement.quantity
+                ),
+                "invalid worker devices",
+            )
+        expected = set()
+        for need in needs:
+            width = need.quantity
+            if need.sizing != "fixed":
+                if placement is None and need.sizing == "optional-placement":
+                    continue
+                if (
+                    not placement
+                    or placement.kind != need.kind
+                    or placement.quantity < width
+                ):
+                    raise ValueError("missing resource placement")
+                width = placement.quantity
+            expected.add((need.kind, need.purpose, width))
         require(
-            bool(plan.resource) == any(r.role == name for r in task.resources),
-            "missing or unexpected host demand",
+            bool(plan.resource) == bool(expected), "missing or unexpected host demand"
         )
         if plan.resource:
-            expected = {
-                (r.kind, r.purpose, r.quantity)
-                for r in task.resources
-                if r.role == name
-            }
             require(
-                {
+                len(plan.resource["limits"]) == len(expected)
+                and {
                     (r["kind"], r["purpose"], r["quantity"])
                     for r in plan.resource["limits"]
+                    if r["role"] == name
                 }
                 == expected,
                 "logical role limit mismatch",

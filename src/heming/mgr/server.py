@@ -518,6 +518,8 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
             raise StateError(404, "not_found", f"Unknown path: {path}")
 
         resource = rest[0]
+        operations = self.server.service.operations
+        remote = operations.worker if not from_admin else None
 
         if (
             resource in ("resources", "lifecycle", "audit", "notices", "readiness")
@@ -568,6 +570,8 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if resource == "status" and len(rest) == 1 and method == "GET":
             status = state.get_status()
+            if remote:
+                status.update(remote.view(caller_id, "status"))
             if from_admin:
                 status["unresolved_operations"] = (
                     self.server.service.operations.unresolved()
@@ -576,7 +580,12 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
             return 200, status, None, False
 
         if resource == "queue" and len(rest) == 1 and method == "GET":
-            return 200, state.get_queue(), None, False
+            return (
+                200,
+                remote.view(caller_id, "queue") if remote else state.get_queue(),
+                None,
+                False,
+            )
 
         if resource == "audit" and len(rest) == 1 and method == "GET":
             return 200, state.get_audit(), None, False
@@ -721,6 +730,8 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if resource == "claims" and len(rest) == 2 and method == "DELETE":
             key = _claim_key(caller_id, rest[1])
+            if remote and remote.has_claim(key):
+                return 200, remote.cancel_claim(key, caller_id), None, False
             return (
                 200,
                 state.cancel_lease(
@@ -742,6 +753,34 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                     from_admin=from_admin,
                     peer_pid=peer_pid,
                 )
+                if remote and (req.resources or req.resource_ids):
+                    if set(body).difference(
+                        {
+                            "role",
+                            "resources",
+                            "resource_ids",
+                            "eligible_resource_ids",
+                            "exclude_resource_ids",
+                            "strict",
+                            "idle_profile",
+                            "slots",
+                            "wait_s",
+                            "queue_timeout_s",
+                            "nonblock",
+                            "ttl_s",
+                            "note",
+                            "pid",
+                            "start_ticks",
+                            "boot_id",
+                            "metadata",
+                            "claim_id",
+                            "retry_of",
+                        }
+                    ):
+                        raise StateError(400, "invalid_request")
+                    with operations.lock:
+                        code, resp = remote.acquire(req, body.get("retry_of"))
+                    return code, resp, None, False
                 worker_window = None
                 if (
                     not from_admin
@@ -799,6 +838,14 @@ class _HemingMgrRequestHandler(http.server.BaseHTTPRequestHandler):
                 granted_id = resp["lease_id"] if req.track_delivery else None
                 return code, resp, granted_id, False
 
+            if len(rest) >= 2 and remote and remote.owns(rest[1]):
+                body = self._read_json_body(strict=True) if method == "POST" else {}
+                return (
+                    200,
+                    remote.follow(caller_id, method, rest[1:], body),
+                    None,
+                    False,
+                )
             if len(rest) == 2:
                 lease_id = rest[1]
                 if method == "GET":

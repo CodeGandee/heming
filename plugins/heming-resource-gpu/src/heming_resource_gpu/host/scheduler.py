@@ -1175,7 +1175,9 @@ class Pool:
             },
         }
 
-    def _job(self, action: str, req: Request, record: Document) -> Document:
+    def _job(
+        self, action: str, req: Request, record: Document, *, defer_open: bool
+    ) -> Document:
         if action == "cleanup":
             return self._cleanup_observation(req)
         raw = record["registration"]
@@ -1320,7 +1322,7 @@ class Pool:
                             == "authoring"
                             else None,
                             ttl_s=payload["timeout_s"],
-                            nonblock=not wait,
+                            nonblock=not wait and not defer_open,
                             queue_timeout_s=None
                             if payload.get("queue_deadline")
                             else (wait or None),
@@ -1332,6 +1334,10 @@ class Pool:
             if not opened:
                 claim = reply["data"]
                 while claim["status"] == "queued":
+                    if defer_open:
+                        # Keep the stable claim in the scheduler, including its
+                        # priority and absolute deadline, while releasing the RPC.
+                        raise StateError(409, "deferred")
                     if self._stop.wait(0.1):
                         # The original stable ID remains in SQL. The same
                         # operation can resume only on its original budget.
@@ -1627,13 +1633,15 @@ class Pool:
             return m.repair(devices, uuid)
         raise ValueError("unknown recovery operation")
 
-    def handle(self, req: Request, record: Document, *, admin: bool) -> Document:
+    def handle(
+        self, req: Request, record: Document, *, admin: bool, defer_open: bool = False
+    ) -> Document:
         """Dispatch only permitted operations under a verified registration."""
         if self._stop.is_set():
             raise StateError(503, "host_draining")
         group, _, action = req.operation.partition(".")
         if group == "job":
-            return self._job(action, req, record)
+            return self._job(action, req, record, defer_open=defer_open)
         if group == "maintenance" and admin:
             return self._maintenance(action, req.payload)
         if group != "resource":

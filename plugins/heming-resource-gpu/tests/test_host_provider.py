@@ -276,5 +276,79 @@ def test_reserved_job_claim_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
                 == "failed"
             )
             assert host.call("status")["physical"]["leases"] == []
+            # An explicit queue deadline opts into durable, nonblocking opens.
+            assert provider.durable_job_queue
+            pool.state.fence_gpu(gpu, "operator")
+            queued = {**payload, "queue_deadline": time.time() + 60}
+            for job in ("first", "second", "third", "second"):
+                with pytest.raises(HostError, match="deferred"):
+                    client.call("job.open", job_id=job, **queued)
+            original = pool.state.get_queue()["queue"]
+            assert len(original) == 3
+            assert all(
+                row["queue_expires_at"] == queued["queue_deadline"] for row in original
+            )
+            server.close()
+            provider = GpuHostProvider(
+                state, {"simulate_gpus": 1, "exclusive_host": True}
+            )
+            server = ResourceServer(state, runtime=_Runtime(), provider=provider)
+            server.start()
+            pool = provider.authority.pools["run1"]
+            monkeypatch.setattr(pool.jobs, "arm", guard)
+            with pytest.raises(HostError, match="deferred"):
+                client.call("job.open", job_id="first", **queued)
+            assert pool.state.get_queue()["queue"] == original
+            assert client.call("job.cancel_pending", job_id="second", **queued) == {
+                "cancelled": True
+            }
+            pool.state.unfence_gpu(gpu, "operator")
+            for position, job in ((0, "first"), (2, "third")):
+                for _ in range(100):
+                    try:
+                        grant = client.call("job.open", job_id=job, **queued)
+                    except HostError as exc:
+                        assert exc.code == "deferred"
+                        time.sleep(0.05)
+                    else:
+                        break
+                else:
+                    pytest.fail("Failed to grant the original queued claim")
+                assert grant["lease_id"] == original[position]["lease_id"]
+                client.call("job.cancel", session_id=grant["session_id"])
+            with pytest.raises(HostError, match="busy"):
+                client.call("job.open", job_id="second", **queued)
+            assert host.call("status")["physical"]["leases"] == []
         finally:
             server.close()
+
+
+def test_projection_accepts_only_physical_devices() -> None:
+    """Keep explicit identity across Docker request and worker probe."""
+    from heming_resource_gpu.plugin import GpuResourceBackendPlugin
+
+    devices = ["GPU-00000000-0000-0000-0000-00000000000" + str(i) for i in range(4)]
+    projected = GpuResourceBackendPlugin.device_projection_v1(devices)
+    assert projected["args"] == [
+        "--gpus",
+        'driver=nvidia,"device=' + ",".join(devices) + '"',
+    ]
+    assert projected["request"]["DeviceIDs"] == devices
+    for invalid in ([], ["0"], [devices[0]] * 2, ["all"], [devices[0][:10]]):
+        with pytest.raises(ValueError):
+            GpuResourceBackendPlugin.device_projection_v1(invalid)
+
+
+def test_mapped_worker_rejects_wrong_physical_uuid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse to execute the command when CUDA selects another physical device."""
+    from heming_resource_gpu import _mapped_command as mapped
+
+    selected = "GPU-00000000-0000-0000-0000-000000000001"
+    monkeypatch.setenv("HEMING_MGR_LEASE_ID", "worker-example")
+    monkeypatch.setenv("HEMING_MGR_RESOURCE_IDS", selected)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", selected)
+    monkeypatch.setattr(mapped, "_mapped", lambda: selected[:-1] + "2")
+    with pytest.raises(RuntimeError, match="grant mismatch"):
+        mapped._main(["unreachable"])

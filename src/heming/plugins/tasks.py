@@ -240,6 +240,9 @@ class ResourceNeed(_Contract):
 
     kind: Name
     quantity: int = Field(gt=0)
+    sizing: Literal["fixed", "placement", "optional-placement"] = Field(
+        default="fixed", exclude_if=lambda v: v == "fixed"
+    )
     purpose: Name
     role: Name
 

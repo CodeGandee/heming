@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from heming.mgr.guidance import Guidance
 from heming.mgr.proc import LinuxProcReader
+from heming.mgr.state import ClaimRequest as LogicalClaim
 from heming.mgr.state import StateError
 from heming.mgr.storage import ManagerStore
 
@@ -103,10 +105,14 @@ class Forwarder:
     """Persist a run-local SQL intent before forwarding a physical GPU operation."""
 
     def __init__(
-        self, store: ManagerStore, state: GpuRunState, settings: Document
+        self,
+        store: ManagerStore,
+        state: GpuRunState | GpuServeConfig,
+        settings: Document,
     ) -> None:
         self.store = store
         self.state = state
+        self.config = state if isinstance(state, GpuServeConfig) else state.config
         self.host = HostClient(
             Path(settings["socket"]),
             settings["registration"],
@@ -121,7 +127,7 @@ class Forwarder:
         self.live: set[str] = set()
         self.authorize_worker: Callable[[str], tuple[str, int, float]]
         if (
-            not state.config.agent_tokens
+            not self.config.agent_tokens
             or type(self.generation) is not int
             or self.generation < 1
         ):
@@ -301,6 +307,8 @@ class Forwarder:
 
     def get_audit(self) -> Document:
         """Combine the local lifecycle with the allocation's physical audit."""
+        if isinstance(self.state, GpuServeConfig):
+            raise StateError(403, "forbidden")
         return {**self.state.get_audit(), "devices": self.call("audit")["devices"]}
 
     def _physical_id(self, key: str) -> str:
@@ -369,7 +377,7 @@ class Forwarder:
         self, req: ClaimRequest, *, retry_of: str | None = None
     ) -> tuple[int, Document]:
         """Bind the socket peer, verified controls, and absolute acquisition budget."""
-        reserved_slot = self.state.config.reserved_slot_name
+        reserved_slot = self.config.reserved_slot_name
         if (
             req.from_admin_socket
             or req.role != "agent"
@@ -377,7 +385,7 @@ class Forwarder:
                 req.allow_yellow
                 and (
                     req.profile
-                    or not self.state.config.worker_allow_yellow.get(req.holder, True)
+                    or not self.config.worker_allow_yellow.get(req.holder, True)
                 )
             )
             or reserved_slot in (req.slots or {})
@@ -474,13 +482,13 @@ class Forwarder:
 
     def set_slot(self, name: str, capacity: int) -> Document:
         """Forward slot capacity updates to the physical owner."""
-        if name == self.state.config.reserved_slot_name:
+        if name == self.config.reserved_slot_name:
             raise StateError(403, "derived_capacity")
         return self.call("set_slot", name=name, capacity=capacity)
 
     def delete_slot(self, name: str) -> Document:
         """Forward slot deletion to the physical owner."""
-        if name == self.state.config.reserved_slot_name:
+        if name == self.config.reserved_slot_name:
             raise StateError(403, "derived_capacity")
         return self.call("delete_slot", name=name)
 
@@ -523,3 +531,149 @@ class Forwarder:
     def unfence_gpu(self, gpu_ref: str, owner: str) -> Document:
         """Forward GPU unfencing to the physical owner."""
         return self.call("unfence", gpu_ref=gpu_ref, owner=owner)
+
+
+class ManagedLeases(Forwarder):
+    """Translate managed worker operations into authenticated physical leases."""
+
+    def __init__(
+        self, store: ManagerStore, guidance: Guidance, settings: Document
+    ) -> None:
+        placement = settings["placement"]
+        self.units = placement["device_ids"]
+        permissions = placement["permissions"]
+        if (
+            set(permissions) != set(guidance.state.config.agent_tokens)
+            or not self.units
+        ):
+            raise ValueError("incomplete worker authorization")
+        super().__init__(
+            store,
+            GpuServeConfig(
+                agent_tokens=guidance.state.config.agent_tokens,
+                worker_allow_yellow=permissions,
+            ),
+            settings,
+        )
+        self.guidance = guidance
+        self.authorize_worker = self._authorize
+
+    def _authorize(self, member: str) -> tuple[str, int, float]:
+        self.guidance.operation_window(member)
+        return self.guidance.authorize_worker(member)
+
+    def has_claim(self, key: str) -> bool:
+        """Identify the original stable request even after a lost reply."""
+        return self.store.document("host_operations", key) is not None
+
+    def owns(self, lease_id: str) -> bool:
+        """Recognize the physical namespace independently of local slot claims."""
+        return lease_id.startswith("worker-")
+
+    def view(self, member: str, action: str) -> Document:
+        """Filter host inventory to the authenticated caller and visible devices."""
+        self._authorize(member)
+        view = self.call(action)
+        if action == "queue":
+            return {"queue": [r for r in view["queue"] if r["holder"] == member]}
+        worker_gpu_view(view, member, self.config)
+        return {
+            "gpus": view["gpus"],
+            "leases": [r for r in view["leases"] if r["holder"] == member],
+        }
+
+    def busy(self, member: str) -> bool:
+        """Require physical return before accepting new task work."""
+        return any(r["holder"] == member for r in self.call("queue")["queue"]) or any(
+            r["holder"] == member for r in self.call("status")["leases"]
+        )
+
+    def outstanding(self) -> int:
+        """Count queued and granted work for administrative drain checks."""
+        return len(self.call("queue")["queue"]) + len(self.call("status")["leases"])
+
+    def _project(self, data: Document) -> Document:
+        if data.get("status") == "granted":
+            units = data["gpu_uuids"]
+            if (
+                len(units) != 1
+                or units[0] not in self.units
+                or data.get("recovery_hold")
+            ):
+                raise StateError(409, "invalid_worker_grant")
+            data = {
+                **data,
+                "resource_ids": units,
+                "env": {"CUDA_VISIBLE_DEVICES": units[0]},
+            }
+        return data
+
+    def acquire(self, req: LogicalClaim, retry: str | None) -> tuple[int, Document]:
+        """Admit a single physical device with a bounded wait and stable identity."""
+        if (
+            req.resources != 1
+            or req.role != "agent"
+            or req.slots
+            or req.metadata
+            or not req.stable_id
+            or req.wait_s
+            or req.ttl_s is not None
+            or (retry and not self.owns(retry))
+        ):
+            raise StateError(403, "forbidden")
+        for ids in (
+            req.resource_ids,
+            req.eligible_resource_ids,
+            req.exclude_resource_ids,
+        ):
+            if ids is not None and (
+                len(set(ids)) != len(ids) or not set(ids) <= set(self.units)
+            ):
+                raise StateError(400, "invalid_physical_uuid")
+        strict = req.strict or req.idle_profile == "strict"
+        code, data = self.claim_lease(
+            ClaimRequest(
+                holder=req.holder,
+                gpus=1,
+                gpu_ids=list(req.resource_ids) if req.resource_ids else None,
+                eligible_uuids=req.eligible_resource_ids,
+                exclude_uuids=list(req.exclude_resource_ids or []),
+                profile=strict,
+                allow_yellow=not strict and self.config.worker_allow_yellow[req.holder],
+                wait_s=0,
+                nonblock=req.nonblock,
+                queue_timeout_s=req.queue_timeout_s,
+                stable_id=req.stable_id,
+                peer_host_pid=req.peer_host_pid,
+                track_delivery=False,
+                note=req.note,
+            ),
+            retry_of=retry,
+        )
+        self._verify(data)
+        return code, self._project(data)
+
+    def follow(
+        self, member: str, method: str, path: list[str], body: Document
+    ) -> Document:
+        """Recheck ownership and window before use and allow return after expiry."""
+        self.guidance.operation_member(member)
+        identity: Document = {"caller_id": member, "from_admin": False}
+        lease = path[0]
+        if len(path) == 1 and method == "GET":
+            return self._project(self.get_lease(lease, **identity))
+        if len(path) == 1 and method == "DELETE":
+            return self.cancel_lease(lease, **identity)
+        if method == "POST" and path[1:] == ["heartbeat"]:
+            return self.heartbeat_lease(lease, **identity)
+        if method == "POST" and path[1:] == ["release"]:
+            return self.release_lease(
+                lease,
+                quality=body.get("quality", "good"),
+                cleanup_uncertain=bool(body.get("cleanup_uncertain")),
+                reason=body.get("reason"),
+                **identity,
+            )
+        if method == "POST" and path[1:] == ["contention"]:
+            return self.report_contention(lease, **identity)
+        raise StateError(400, "invalid_worker_action")

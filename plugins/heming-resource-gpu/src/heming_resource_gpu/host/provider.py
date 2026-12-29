@@ -76,6 +76,7 @@ class GpuHostProvider:
     """
 
     kind = "gpu"
+    durable_job_queue = True
 
     def __init__(self, root: Path, settings: Document) -> None:
         self.root = root
@@ -294,7 +295,13 @@ class GpuHostProvider:
             try:
                 if req.operation in {"resource.claim", "job.open"}:
                     self.authority.workarounds.notify(pool, "lease_request")
-                result = pool.handle(req, record, admin=False)
+                result = pool.handle(
+                    req,
+                    record,
+                    admin=False,
+                    defer_open=req.operation == "job.open"
+                    and "queue_deadline" in req.payload,
+                )
                 if limit.role == "agent":
                     self._visible(req.operation, result, units)
                 return {"result": result}

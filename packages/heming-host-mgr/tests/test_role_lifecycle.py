@@ -929,3 +929,77 @@ def test_upgrade_rollback_and_held_replacement(
     )
     for path, data in retained.items():
         assert path.read_bytes() == data
+
+
+def test_worker_projection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Require exact worker-only device requests at creation and reattachment."""
+    from heming_host_mgr.role_plan import RESOURCE_PATH
+
+    spec = _spec(tmp_path)
+    cfg = spec["config"]
+    agent = cfg["roles"]["agent"]
+    units = ["unit-a", "unit-b"]
+    directory = tmp_path / "devices"
+    directory.mkdir()
+    cfg["task_runtime"]["resources"] = [
+        {
+            "kind": "device",
+            "purpose": "work",
+            "role": "agent",
+            "quantity": 1,
+            "sizing": "placement",
+        }
+    ]
+    cfg["task_runtime"]["extensions"] = [
+        {
+            "group": "heming.resources",
+            "name": "device",
+            "distribution": "device",
+            "version": "1",
+        }
+    ]
+    agent["resource"] = {
+        "role": "agent",
+        "directory": str(directory),
+        "limits": [
+            {"role": "agent", "kind": "device", "purpose": "work", "quantity": 2}
+        ],
+        "placement": {
+            "version": 1,
+            "kind": "device",
+            "quantity": 2,
+            "device_ids": units,
+        },
+    }
+    agent["mounts"][RESOURCE_PATH] = [str(directory), True]
+    view = {
+        "request": {"DeviceIDs": units},
+        "args": ["--example", "unit-a,unit-b"],
+        "probe": ["device-list"],
+    }
+    backend = SimpleNamespace(device_projection_v1=lambda ids: view)
+    monkeypatch.setattr(
+        "heming.plugins.managed_registry",
+        lambda *args, **kwargs: SimpleNamespace(
+            get_resource_backend=lambda name: backend
+        ),
+    )
+    docker = _Docker(monkeypatch, spec)
+    reg = c.Registration.model_validate(cfg)
+    args = c.create_args(reg, REG, 1)
+    assert "--example" in args and "--example" not in c.create_args(
+        reg, REG, 1, role="archive"
+    )
+    cid = docker.run(*args)
+    obj = docker.live[cid]
+    with pytest.raises(ValueError, match="device request"):
+        c.validate_container(obj, reg, REG, 1)
+    obj["HostConfig"]["DeviceRequests"] = [view["request"]]
+    c.validate_container(obj, reg, REG, 1)
+    monkeypatch.setattr(
+        c, "docker", lambda *args: "unit-b\nunit-a" if "20002:20002" in args else ""
+    )
+    c.verify_visible(reg, "agent", cid)
+    monkeypatch.setattr(c, "docker", lambda *args: "unit-a\nunit-c")
+    with pytest.raises(ValueError, match="identity drift"):
+        c.verify_visible(reg, "agent", cid)

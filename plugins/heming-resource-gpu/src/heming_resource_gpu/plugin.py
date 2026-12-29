@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -107,6 +108,37 @@ class GpuResourceBackendPlugin(BaseResourceBackendPlugin):
         self._leases: dict[str, tuple[str, str, tuple[str, ...]]] = {}
         self._unit_lease: dict[str, str] = {}
         self._discovered = False
+
+    @staticmethod
+    def device_projection_v1(ids: list[str]) -> dict[str, Any]:
+        """Select complete physical UUIDs and verify Docker's normalized device request."""
+        if (
+            not ids
+            or len(set(ids)) != len(ids)
+            or not all(
+                re.fullmatch(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", v)
+                for v in ids
+            )
+        ):
+            raise ValueError("expected distinct physical GPU UUIDs")
+        return {
+            "args": ["--gpus", 'driver=nvidia,"device=' + ",".join(ids) + '"'],
+            "request": {
+                "Driver": "nvidia",
+                "Count": 0,
+                "DeviceIDs": ids,
+                "Capabilities": [["gpu"]],
+                "Options": {},
+            },
+            "probe": ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
+        }
+
+    @staticmethod
+    def worker_adapter_v1(store: Any, guidance: Any, settings: dict[str, Any]) -> Any:
+        """Route authenticated managed leases to the attached host only."""
+        from .forward import ManagedLeases
+
+        return ManagedLeases(store, guidance, settings)
 
     def host_provider(self, root: Path, settings: dict[str, Any]) -> HostProvider:
         """Serve physical requests through the existing persistent host authority."""

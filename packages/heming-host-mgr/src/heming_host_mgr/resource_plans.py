@@ -26,14 +26,35 @@ def bind_resources(
     limits = {(limit.role, limit.purpose): limit for limit in target.host_resources}
     require(len(limits) == len(target.host_resources), "duplicate host resource policy")
     used: set[tuple[str, str]] = set()
+    placed: set[str] = set()
     for need in needs:
         key = need.role, need.purpose
         limit = limits.get(key)
+        projection = target.resource_placements.get(need.role)
+        quantity = need.quantity
+        if need.sizing != "fixed":
+            if not projection and need.sizing == "optional-placement" and not limit:
+                continue
+            if (
+                not projection
+                or projection.kind != need.kind
+                or projection.quantity < need.quantity
+            ):
+                raise ResourceError("missing or incompatible resource placement")
+            quantity = projection.quantity
+            placed.add(need.role)
+            ids = projection.device_ids
+            if ids and (
+                need.role != "agent"
+                or len(set(ids)) != len(ids)
+                or len(ids) != quantity
+            ):
+                raise ResourceError("invalid worker device projection")
         if (
             not limit
             or key in used
             or limit.kind != need.kind
-            or not 0 < need.quantity <= limit.quantity
+            or not 0 < quantity <= limit.quantity
         ):
             raise ResourceError("host resource policy mismatch")
         used.add(key)
@@ -58,7 +79,11 @@ def bind_resources(
                 "limits": [],
             },
         )
-        binding["limits"].append({**limit.model_dump(), "quantity": need.quantity})
+        binding["limits"].append({**limit.model_dump(), "quantity": quantity})
+        if projection and need.sizing != "fixed":
+            binding["placement"] = projection.model_dump(mode="json")
+    if placed != target.resource_placements.keys():
+        raise ResourceError("unexpected resource placement")
     return bindings
 
 

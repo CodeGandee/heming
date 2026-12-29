@@ -460,6 +460,7 @@ class _Operation:
             state["websearch_proxy_delivered"] = True
             self.save()
         if plan.resource:
+            c.verify_visible(self.reg, role, state["container_id"])
             resources.attach_resource(
                 plan.resource, state["generation"], state["container_id"], plan.uid
             )
@@ -578,6 +579,7 @@ class _Operation:
             state["authorized"] = state["attachment"] == "attached"
             try:
                 if plan.resource:
+                    c.verify_visible(self.reg, role, state["container_id"])
                     health = resources.verify_resource(
                         plan.resource, state["generation"]
                     )

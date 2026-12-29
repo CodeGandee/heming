@@ -210,6 +210,50 @@ def _capabilities_match(host: Document, role: str) -> bool:
     return {name.removeprefix("CAP_") for name in added} == expected
 
 
+def device_projection(reg: Registration, role: str) -> Document | None:
+    """Load the approved backend's exact device request for this sealed consumer."""
+    from heming.plugins import EP_RESOURCES, managed_registry
+
+    placement = (reg.roles[role].resource or {}).get("placement", {})
+    if not placement.get("device_ids"):
+        return None
+    kind = placement["kind"]
+    refs = [
+        r
+        for r in reg.task_runtime.extensions
+        if r.group == EP_RESOURCES and r.name == kind and not r.members
+    ]
+    if role != "agent" or len(refs) != 1:
+        raise ValueError("unapproved device projection")
+    plugin = managed_registry(refs, groups=[EP_RESOURCES]).get_resource_backend(kind)
+    project = getattr(plugin, "device_projection_v1", None)
+    if not project:
+        raise ValueError("missing device projection interface")
+    result: Document = project(placement["device_ids"])
+    return result
+
+
+def verify_visible(reg: Registration, role: str, container_id: str) -> None:
+    """Check the physical view as each worker account before granting access."""
+    from heming.accounts import worker_uids
+
+    if view := device_projection(reg, role):
+        for uid in set(
+            worker_uids(
+                {"worker_uid": reg.worker_uid, "worker_accounts": reg.worker_accounts}
+            )
+        ):
+            actual = docker(
+                "exec",
+                "--user",
+                f"{uid}:{reg.worker_uid}",
+                container_id,
+                *view["probe"],
+            ).splitlines()
+            if sorted(actual) != sorted(view["request"]["DeviceIDs"]):
+                raise ValueError("worker device identity drift")
+
+
 def validate_container(
     obj: Document,
     reg: Registration,
@@ -235,6 +279,12 @@ def validate_container(
     cfg = obj["Config"]
     host = obj["HostConfig"]
     labels = cfg.get("Labels") or {}
+    projection = device_projection(reg, role)
+    expected_requests = [projection["request"]] if projection else []
+    if (host.get("DeviceRequests") or []) != expected_requests or host.get(
+        "DeviceCgroupRules"
+    ):
+        raise ValueError("container device request drift")
     if (
         labels.get("heming.role") != role
         or labels.get("heming.registration") != name
@@ -260,7 +310,6 @@ def validate_container(
         or any(
             host.get(k)
             for k in (
-                "DeviceRequests",
                 "Devices",
                 "PortBindings",
                 "Binds",
@@ -377,6 +426,8 @@ def create_args(
         "--security-opt=no-new-privileges",
         "--read-only",
     ]
+    if projection := device_projection(reg, role):
+        argv.extend(projection["args"])
     for directory, options in run_tmpfs(reg, role).items():
         argv.extend(["--tmpfs", f"{directory}:{options}"])
     if role == "agent":

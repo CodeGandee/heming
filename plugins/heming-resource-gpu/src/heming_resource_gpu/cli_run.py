@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -491,7 +492,13 @@ def build_run_gpu_group() -> click.Group:
                 else parse_duration_s(cooldown_str)
             )
             spec = RunSpec(
-                command=command,
+                command=[
+                    sys.executable,
+                    "-I",
+                    "-m",
+                    "heming_resource_gpu._mapped_command",
+                    *command,
+                ],
                 resources=gpus,
                 resource_ids=_parse_gpu_refs(gpu_ids) if gpu_ids else None,
                 eligible_resource_ids=list(eligible_uuids) if eligible_uuids else None,

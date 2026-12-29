@@ -495,3 +495,46 @@ def test_facade_claim_outage_and_managed_allocator(
         assert len(agent.status()["requests"]) == 2
     finally:
         store.close()
+
+
+def test_reviewed_width_and_optional_role(root: Path) -> None:
+    """Expand only explicitly placement-sized needs within the reviewed ceilings."""
+    needs = [
+        ResourceNeed(
+            role=role,
+            kind="slot",
+            quantity=1,
+            purpose=purpose,
+            sizing="optional-placement" if role == "agent" else "placement",
+        )
+        for role, purpose in (("agent", "work"), ("board", "run"), ("board", "check"))
+    ]
+    target = HostTarget.model_validate(
+        {
+            "hostname": "local",
+            "host_admin_socket": str(root / "admin.sock"),
+            "host_resources": [
+                {
+                    "role": "board",
+                    "kind": "slot",
+                    "purpose": p,
+                    "pool": "cpu",
+                    "quantity": 5,
+                }
+                for p in ("run", "check")
+            ],
+            "resource_placements": {
+                "board": {"version": 1, "kind": "slot", "quantity": 4}
+            },
+        }
+    )
+    bindings = bind_resources(target, "test", needs)
+    assert set(bindings) == {"board"} and [
+        limit["quantity"] for limit in bindings["board"]["limits"]
+    ] == [4, 4]
+    target.resource_placements["board"].quantity = 6
+    with pytest.raises(ResourceError):
+        bind_resources(target, "test", needs)
+    target.resource_placements.clear()
+    with pytest.raises(ResourceError):
+        bind_resources(target, "test", needs)

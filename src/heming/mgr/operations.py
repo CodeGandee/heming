@@ -61,6 +61,34 @@ class Operations:
             role: TaskClient(Path(path), self.registration, role)
             for role, path in binding.get("task_clients", {}).items()
         }
+        self.worker: Any = None
+        attachment = binding.get("resource_attachment", {})
+        if placement := attachment.get("placement"):
+            from heming.plugins import EP_RESOURCES, managed_registry
+
+            kind = placement["kind"]
+            backend = managed_registry(
+                [
+                    r
+                    for r in self.runtime.extensions
+                    if r.group == EP_RESOURCES and r.name == kind and not r.members
+                ],
+                groups=[EP_RESOURCES],
+            ).get_resource_backend(kind)
+            factory = getattr(backend, "worker_adapter_v1", None)
+            if (
+                not factory
+                or placement["version"] != 1
+                or attachment["role"] != "agent"
+                or attachment["registration"] != self.registration
+                or attachment["generation"] != binding["generation"]
+            ):
+                raise ValueError("invalid scoped worker provider")
+            self.worker = factory(
+                store,
+                guidance,
+                {**attachment, "supervision_file": binding["supervision_file"]},
+            )
         self.host = from_host_binding(binding.get("resource_attachment", {}))
         self.lock = threading.RLock()
         if self.operations and not (self.registration and self.revision):
@@ -240,7 +268,11 @@ class Operations:
     def unresolved(self) -> int:
         """Reconcile unacknowledged requests for operator inspection and drain."""
         with self.lock:
-            return sum(
+            pending = 0
+            if self.worker:
+                self.worker.reconcile_workers()
+                pending = self.worker.outstanding()
+            return pending + sum(
                 self._recover(k, r)["state"] != "settled"
                 for k, r in self.store.documents(_KIND).items()
                 if r["state"] in ("intent", "uncertain", "returning")
@@ -302,6 +334,8 @@ class Operations:
                 if old["fingerprint"] != fingerprint:
                     raise StateError(409, "conflicting_request")
                 return self._recover(key, old, retry=data)
+            if self.worker and self.worker.busy(member):
+                raise StateError(409, "worker_lease_active")
             try:
                 op = self._check(self.operations.get(name), member, target)
                 if (

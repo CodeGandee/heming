@@ -178,6 +178,12 @@ def prepare(
             "generation": generation,
             "socket": "/run/heming/resources/host.sock",
         }
+        scope = runtime["resource_bindings"]["agent"]
+        if scope.get("placement", {}).get("device_ids"):
+            require(len(scope["limits"]) == 1, "ambiguous worker provider")
+            raw["host_binding"]["resource_attachment"].update(
+                placement=scope["placement"], purpose=scope["limits"][0]["purpose"]
+            )
     if data is not None and binding is not None:
         raw["host_binding"]["websearch_directory"] = [binding.device, binding.inode]
     raw_dsn = manager.state_store.dsn_file
