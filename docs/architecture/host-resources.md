@@ -115,3 +115,31 @@ The native GPU administration endpoint remains responsible for membership, bindi
 Keep the current service and state through retirement of its dependent registrations. To switch from dedicated serving, drain the consumers, reconcile outstanding jobs and verify all holds before stopping the current writer. Back up the stopped state, preserve its ownership and permissions, then open the same directory with the matching release and provider configuration. Compare the recovered inventory, grants and outstanding obligations before admitting new work. A second writer is refused. Never start a new ledger for the same hardware to work around missing or inconsistent state. Use the recorded release and original ledger for recovery or rollback.
 
 For a mediated worker claim, keep the original request key. Use `heming-run-mgr agent operation status KEY` to reconcile an uncertain reply. After the permitted work is quiescent, use `heming-run-mgr agent operation release KEY` to return that member's slot. A retry uses the same key. The host retains any pending cleanup obligation across disconnection and retirement.
+
+## Independent ownership and delegated workers
+
+The [service operator](task-containers.md#service-deployments-with-no-agent) can give a service role its own host limits before any participant exists. A CPU report service can also run with no resource demand. Human participants have no resource administration privileges. An organization needs a separate operator decision to use any part of a service allocation.
+
+For the GPU backend, follow this order. Keep the native operator socket and generic admin socket private.
+
+1. Reserve idle UUIDs through the host's approved allocation authority. Add the selected members and read their current generations. Register the service as `svc-<instance>` with `service_role`, numeric `service_uid`, immutable image, network, a dedicated writable exchange at `/run/heming/exchange`, reviewed execution profiles and the canonical `allocation_digest`. Omit fleet, run, worker and Python project fields. Bind the ordered UUID allocation using those generations. Record the resulting `allocation_id` and `allocation_generation`.
+2. In the service target set the role's `host_resources` entry to the bound pool ID, `kind: gpu`, authorized job purpose and reserved pool width. The service receives a scoped role socket. Only the host starts privileged jobs under the approved profiles. Keep the exchange outside all participant workspaces.
+3. For a participating run, select a subset of the eligible worker UUIDs. Put the same ordered list in `resource_placements.agent.device_ids` and the protected agent limit's `delegation.units`. Match `quantity` to the list length. Reserved-only units remain unavailable. Each delegated limit also specifies the following fields.
+
+| Field | Required value |
+| --- | --- |
+| `pool`, `role`, `purpose`, `max_seconds` | Owner's allocation ID, `agent`, approved worker purpose and maximum request duration |
+| `delegation.owner`, `delegation.allocation_generation` | Service registration and current native generation |
+| `delegation.participation` | This run's enrollment ID. It is `org-` followed by the first 40 hex characters of Heming's canonical fingerprint of the array `[run_registration, service_registration]`. |
+| `delegation.worker_uids` | Explicit member-to-UID mapping consistent with the selected account model |
+| `delegation.expires` | Absolute Unix time within the enrollment. Worker authorization and queue deadlines must fit inside it. |
+
+The host checks the current attachment, role, UID, Docker device request and generation. The owner's scheduler handles local work and reserved jobs together. It preserves the original claimant and deadline on retry. A reserved request can wait behind an active worker. Priority affects queuing and does not evict a running lease. A mapped device is visible to the process for the lifetime of its container. Leases coordinate use by cooperating clients. Enforce stronger separation with separate physical placement or a supported hardware isolation boundary.
+
+### Return sequence
+
+1. Stop new worker submissions, withdraw queued claims and let supervised work settle. Revoke the agent attachment and remove its container. A stopped container still has a reusable mapping.
+2. Retry consumer retirement until `retired` is true. A surviving container, held lease, pending worker cleanup or unverified physical return keeps it pending. Reconcile using the original authority and its watchdog evidence. The service can still process other authorized requests. A run must never unbind its owner's allocation.
+3. Close service intake, settle all jobs and collect results. Start service retirement to revoke attachments and remove service containers. While the native allocation remains bound, the operator receipt stays in retirement. Verify no outstanding delegates, jobs or holds, unbind using the exact recorded allocation ID and generation, then retry service retirement. Finally release the physical members using their recorded membership generations and verify the release receipt.
+
+The [simulated host tests](../../plugins/heming-resource-gpu/tests/test_host_provider.py) cover competing consumers, overlapping names, withdrawal, restart and delayed cleanup. The [manual hardware check](../../tests/manual/service_gpu.py) verifies one authorized mapping and independent release. Both use the optional environment. General runs and services with no managed capacity use the default environment.

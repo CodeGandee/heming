@@ -31,6 +31,19 @@ from heming.mgr.server import HemingMgrService
 
 cfg=ServeConfig.from_mapping(json.loads(Path('/fixture/config').read_bytes()))
 svc=HemingMgrService(Path('/tmp/run'),cfg)
+if Path('/etc/heming/tasks/participant.json').exists():
+    from heming.task_client import observe
+    assert observe(Path('/etc/heming/tasks/participant.json'))['authorized']
+if Path('/fixture/drop-reply').exists():
+    import heming.service_protocol as protocol
+    send = protocol.call
+    def interrupt(client, action, **payload):
+        reply = send(client, action, **payload)
+        if action == 'request':
+            protocol.call = send
+            raise ConnectionError('fixture dropped the reply after acceptance')
+        return reply
+    protocol.call = interrupt
 cutoff=time.time()+300
 svc.store.put_documents({('guidance','active'):{
     'phase':'attached','members':{k:{'generation':'session'} for k in cfg.agent_tokens},
@@ -44,7 +57,9 @@ WORKER = r"""
 from pathlib import Path
 from heming.mgr.client import HemingMgrClient,HemingMgrError
 import json,sys,http.client,os
-member,action=sys.argv[1:]
+member,action,key,target=sys.argv[1:]
+assert not os.access("/etc/heming/tasks/participant.json",os.R_OK)
+assert not os.access("/run/heming/participant/p.sock",os.W_OK)
 assert not os.access('/etc/heming/tasks/report.json',os.R_OK)
 assert not os.access('/private/admin.sock',os.W_OK)
 token=Path('/fixtures/'+member).read_text()
@@ -55,9 +70,9 @@ if action in ('read','post'):
     r=conn.getresponse()
     print(len(json.loads(r.read())['reports']) if action=='read' else r.status)
 else:
-    body={'request_key':'one'}
+    body={'request_key':key}
     if action=='request':
-        body.update(name='report.publish',target='organization',input={'title':'test','digest':'a'*64})
+        body.update(name='report.publish',target=target,input={'title':'test','digest':'a'*64})
     try:
         result=client.request('GET' if action=='list' else 'POST','/v1/operations/'+action,body=None if action=='list' else body)[1]
         print(json.dumps(result))
@@ -84,7 +99,18 @@ def _acl(path: Path, grants: dict[int, int]) -> None:
 class Run:
     """Own only the resources of a new disposable registration."""
 
-    def __init__(self, root: Path, mode: str, agent: str, report: str | None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        mode: str,
+        agent: str,
+        report: str | None,
+        *,
+        service: Path | None = None,
+    ) -> None:
+        self.service = service
+        self.pin: dict[str, Any] = {}
+        self.end = time.time() + 600
         self.name = "hm-test-" + secrets.token_hex(6)
         self.root = root / self.name
         self.root.mkdir(mode=0o700)
@@ -98,11 +124,16 @@ class Run:
             else {"writer": 20002, "reader": 20002}
         )
         self.runtime = TaskRuntimeSpec()
-        if report:
+        if report or service:
             self.runtime = ReportTask().declare_runtime(
                 TaskBindingContext(
                     registration=self.name,
-                    task={"spec": {"mode": "cooperative"}},
+                    task={
+                        "spec": {"mode": "competitive"},
+                        "external": {"reference": "live"},
+                    }
+                    if service
+                    else {"spec": {"mode": "cooperative"}},
                     policy={},
                     services={},
                     members={
@@ -144,6 +175,30 @@ class Run:
             if report
             else {},
         }
+        if service:
+            from heming_host_mgr.host_target import ServiceSelection
+            from heming_host_mgr.service_enrollment import pin
+            from heming_host_mgr.service_plan import load
+
+            plan = load(service)
+            options = ServiceSelection(
+                reference="live",
+                state_dir=str(service),
+                registration=plan.name,
+                plan_digest=plan.summary()["plan"],
+                expires=self.end,
+            )
+            self.pin = pin(
+                options, self.runtime, self.name, "fixture", sorted(self.uids)
+            )
+            host.update(
+                service_client="/etc/heming/tasks/participant.json",
+                service_registration=plan.name,
+                service_participation=self.pin["id"],
+            )
+            (self.root / "client").mkdir(mode=0o700)
+            _acl(self.root / "client", {20001: 5})
+            self.refresh()
         cfg = self.root / "fixture/config"
         cfg.write_text(
             json.dumps(
@@ -157,6 +212,39 @@ class Run:
             )
         )
         _acl(cfg, {20001: 4})
+
+    def refresh(self) -> None:
+        """Reattach to the same service under its current generation."""
+        from heming_host_mgr.service_enrollment import project
+
+        project(self.pin, self.runtime, self.name, 20001, 1, self.root / "client")
+
+    def window(self, epoch: int = 0) -> None:
+        """Fixture equivalent of the verified host supervisor's current wave."""
+        from heming_host_mgr.service_enrollment import window
+
+        state = {
+            "scope": {"registration_id": self.name},
+            "prompts": self.uids,
+            "generation": 1,
+            "epoch": epoch,
+            "job_id": "wave",
+            "deadline": self.end,
+            "held": bool(epoch % 2),
+            "opened": True,
+            "closed": False,
+        }
+        dispatch = {"accepted": 2, "requested": 2, "deadline": self.end, "pending": {}}
+        watch = {
+            "registration": self.name,
+            "generation": 1,
+            "healthy": True,
+            "armed": True,
+            "authoring": True,
+            "cohort": "wave",
+            "cutoff": self.end,
+        }
+        window(self.pin, 1, state, dispatch, watch)
 
     def _launch(self, role: str, uid: int, *args: str) -> None:
         self.ids[role] = _docker(
@@ -207,6 +295,15 @@ class Run:
         """Attach the selected roles to a new private network."""
         self.network = _docker("network", "create", "--internal", self.name)
         mounts = []
+        if self.service:
+            mounts.extend(
+                [
+                    "-v",
+                    f"{self.root}/client:/etc/heming/tasks:ro",
+                    "-v",
+                    f"{self.pin['entry']}:/run/heming/participant:ro",
+                ]
+            )
         if self.report:
             self.start_report(1)
             mounts.extend(["-v", f"{self.root}/access/agent:/etc/heming/tasks:ro"])
@@ -235,7 +332,7 @@ class Run:
             time.sleep(0.1)
         raise RuntimeError("manager did not bind")
 
-    def call(self, member: str, action: str) -> Any:
+    def call(self, member: str, action: str, key: str = "one") -> Any:
         """Run a real worker request with the selected effective UID."""
         uid = self.uids[member]
         return json.loads(
@@ -250,6 +347,8 @@ class Run:
                 WORKER,
                 member,
                 action,
+                key,
+                "review" if self.service else "organization",
             )
         )
 

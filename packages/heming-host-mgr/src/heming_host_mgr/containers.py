@@ -20,11 +20,13 @@ from heming.plugins.tasks import TaskRuntimeSpec
 from heming.support_installation import ENV_PREFIX
 
 from .role_plan import (
+    ENTRY_PATH,
     STATE_PATH,
     TASK_PATH,
     Bind,
     Role,
     RolePlan,
+    ServiceLayout,
     check_roles,
     role_directory,
 )
@@ -53,12 +55,25 @@ class Registration(BaseModel):
     task_runtime: TaskRuntimeSpec
     task_revision: str = Field(min_length=1)
     worker_accounts: Document
+    participation: Document | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
         check_roles(
             self.roles, self.task_runtime, self.worker_uid, self.worker_accounts
         )
+        if bool(self.task_runtime.external) != bool(self.participation):
+            raise ValueError("invalid service participation")
+        if self.participation:
+            from .service_enrollment import validate_pin
+
+            validate_pin(
+                self.participation, self.task_runtime, self.task_revision, self.mounts
+            )
+        elif ENTRY_PATH in self.mounts:
+            raise ValueError("unexpected participant path")
         if self.roles["agent"].uid != self.service_uid:
             raise ValueError("wrong service uid")
         return self
@@ -168,10 +183,10 @@ def inspect_container(container_id: str) -> Document | None:
     return rows[0]
 
 
-def run_tmpfs(reg: Registration, role: str = "agent") -> dict[str, str]:
+def run_tmpfs(reg: Registration | ServiceLayout, role: str = "agent") -> dict[str, str]:
     """Return the read-only container's standard writable tmpfs mounts."""
     mounts = {"/tmp": "rw,nosuid,nodev"}
-    if role == "agent":
+    if role == "agent" and isinstance(reg, Registration):
         mounts["/run/heming-init"] = (
             f"rw,nosuid,nodev,mode=0710,uid=0,gid={reg.service_uid}"
         )
@@ -210,13 +225,15 @@ def _capabilities_match(host: Document, role: str) -> bool:
     return {name.removeprefix("CAP_") for name in added} == expected
 
 
-def device_projection(reg: Registration, role: str) -> Document | None:
+def device_projection(reg: Registration | ServiceLayout, role: str) -> Document | None:
     """Load the approved backend's exact device request for this sealed consumer."""
     from heming.plugins import EP_RESOURCES, managed_registry
 
     placement = (reg.roles[role].resource or {}).get("placement", {})
     if not placement.get("device_ids"):
         return None
+    if isinstance(reg, ServiceLayout):
+        raise TypeError("service device projection")
     kind = placement["kind"]
     refs = [
         r
@@ -254,9 +271,15 @@ def verify_visible(reg: Registration, role: str, container_id: str) -> None:
                 raise ValueError("worker device identity drift")
 
 
+def _owner_labels(reg: Registration | ServiceLayout) -> dict[str, str]:
+    if isinstance(reg, ServiceLayout):
+        return {"deployment": "service-v1"}
+    return {"run": reg.run_id, "fleet": reg.fleet_id}
+
+
 def validate_container(
     obj: Document,
-    reg: Registration,
+    reg: Registration | ServiceLayout,
     name: str,
     generation: int,
     *,
@@ -289,8 +312,7 @@ def validate_container(
         labels.get("heming.role") != role
         or labels.get("heming.registration") != name
         or labels.get("heming.generation") != str(generation)
-        or labels.get("heming.run") != reg.run_id
-        or labels.get("heming.fleet") != reg.fleet_id
+        or any(labels.get("heming." + k) != v for k, v in _owner_labels(reg).items())
     ):
         raise ValueError("container label mismatch")
     if (
@@ -361,7 +383,7 @@ def docker(*args: str) -> str:
 
 
 def create_args(
-    reg: Registration,
+    reg: Registration | ServiceLayout,
     registration: str,
     generation: int,
     *,
@@ -439,8 +461,7 @@ def create_args(
         "registration": registration,
         "generation": str(generation),
         "role": role,
-        "run": reg.run_id,
-        "fleet": reg.fleet_id,
+        **_owner_labels(reg),
     }.items():
         argv.extend(["--label", f"heming.{key}={value}"])
     for dest, spec in plan.mounts.items():
@@ -457,6 +478,7 @@ def create_args(
                     and dest == "/run/heming/private"
                     and (path / prohibited).is_socket()
                     and not (path / prohibited).is_symlink()
+                    and isinstance(reg, Registration)
                     and (path / prohibited).stat().st_uid == reg.service_uid
                 )
                 for prohibited in (

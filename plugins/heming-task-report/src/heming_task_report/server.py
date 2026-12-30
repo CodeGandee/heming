@@ -230,6 +230,15 @@ def listeners(
 
 def main() -> None:
     """Serve both report interfaces from the mounted registration."""
+    config = Path("/etc/heming/tasks")
+    if (config / "deployment.json").is_file():
+        from heming.service_state import serve
+
+        from .independent import ReportDriver
+
+        store = Path("/var/lib/heming/task")
+        serve(config, store, ReportDriver(config, store))
+        return
     public, private = listeners(
         Board(Path("/etc/heming/tasks"), Path("/var/lib/heming/task"))
     )

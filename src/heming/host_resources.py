@@ -27,6 +27,20 @@ class ResourceError(RuntimeError):
     """Report an unavailable provider, rejected attachment or invalid claim."""
 
 
+class Delegation(BaseModel):
+    """Operator-approved consumer scope for a separately owned allocation."""
+
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, allow_inf_nan=False
+    )
+    owner: Name
+    allocation_generation: Count
+    participation: Name
+    units: list[Name] = Field(min_length=1)
+    expires: float = Field(gt=0)
+    worker_uids: dict[Name, Count] = Field(min_length=1)
+
+
 class ResourceLimit(BaseModel):
     """Protected per-role upper bound for one logical purpose."""
 
@@ -37,6 +51,9 @@ class ResourceLimit(BaseModel):
     pool: Name
     quantity: Count
     max_seconds: int = Field(default=3600, gt=0, le=31536000)
+    delegation: Delegation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class HostProvider(Protocol):

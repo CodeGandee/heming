@@ -224,6 +224,15 @@ def observe(path: Path, *, drain: bool = False) -> dict[str, bool]:
     report = {"healthy": False, "authorized": False, "drained": False}
     try:
         data = json.loads(path.read_bytes())
+        if "grant" in data:
+            from .service_protocol import call, client_file
+
+            if not drain:
+                report["authorized"] = (
+                    call(client_file(path), "authorize")["authorized"] is True
+                )
+                report["healthy"] = report["authorized"]
+            return report
         client = TaskClient(
             path, data["scope"]["registration"], data["scope"]["service"]
         )

@@ -2,6 +2,45 @@
 
 Operator-run verification scripts and harnesses that require external services, hardware, or manual steps belong in this directory.
 
+## Independent service verification on 2026-12-30
+
+The operator used an isolated x86-64 Linux Docker host and a standalone Heming source tree. A release with `heming-task-report` and `heming-resource-gpu` verified 47 wheel digests against its inventory for `linux-64` and `linux-aarch64`. All live checks here used x86-64. The default Pixi environment had no installed task or resource entry points. No downstream checkout, competition bundle or evaluator was present.
+
+| Locked check | Observed result |
+| --- | --- |
+| `lint`, `typecheck`, `test`, default | Clean, 199 files typed, 294 passed and 2 UID-switching tests skipped |
+| `lint`, `typecheck`, `test`, GPU | Clean, 199 files typed, 294 passed and the same 2 skipped |
+| `test-gpu-plugin` | 42 passed with simulated resources |
+| Ruff on plugins and mypy on product, plugins and scripts | Clean, 266 files typed |
+| Isolated Ubuntu container with UID switching | Both skipped cases passed |
+
+Each standard test run emitted a Starlette test-client deprecation warning. The [original report](report_docker.py) and [resource](host_resources_docker.py) harnesses also passed with the installed images. They checked a general run, replacement of a run-owned report service, shared and per-agent permissions, credential denials, quarantined capacity, one handoff and independent retirement.
+
+### Independent report service
+
+Follow the [example](../../examples/report-debate/README.md) to install the matching host manager and images. Supply image IDs and a new private root outside the checkout. Use a short absolute path for the Unix sockets.
+
+```sh
+PYTHON="$UV_TOOL_DIR/heming-host-mgr/bin/python"
+"$PYTHON" -I tests/manual/service_docker.py --report "$REPORT_IMAGE" --agent "$AGENT_IMAGE" --root "$SPACE/independent"
+```
+
+The installed service check used agent image `sha256:8060ba7c587c2ce0591e7a29ff6230956240432e53237b10bdaa350adfc2da17` and report image `sha256:016ceed9dc395ae7f7f87dba756fc4e29cd9c677b9262364ac449075a58caed1`. For service `svc-demo-3da90b6b22`, the retired generation 2 receipt matched the SHA-256 digest of the exported evidence. All seven handles were distinct, settled and attributed to the expected three submitters. Each authorized writer using the same local request key had a separate result.
+
+Omit `--agent` to check one human publication, retry, lookup and retirement with no fleet. The integrated check starts the same way. It uses real managers, Unix peer credentials, TLS, private Docker networks and stores with fixture roster and supervision records. It verifies a separate human UID and two organizations with overlapping worker names. An interrupted reply, service replacement and independent departures leave six unique publications and a shared-board read in the evidence. The original cutoff remains unchanged. Two separately frozen and bound five-member debate configurations also selected the same service revision with five readers and two publishers each. No model or live worker wave was started.
+
+### Optional mapped device
+
+Obtain operator authorization for one idle physical UUID on an isolated allocation. Use a fresh root and a host tool environment containing the matching GPU plugin. The harness checks idle telemetry and takes a cooperative exclusive lock on the Linux device. Only use it where that is an approved reservation method.
+
+```sh
+"$PYTHON" -I tests/manual/service_gpu.py --uuid "$GPU_UUID" --agent "$AGENT_IMAGE" --report "$REPORT_IMAGE" --root "$SPACE/mapped"
+```
+
+On A100 UUID `GPU-8719a00b-ee8d-334d-53ef-3d81496521f7`, the worker saw only the delegated UUID and received one lease. A reserved job targeting the same device returned `deferred` twice with one queue entry. Cancellation cleared the entry. Worker return and container removal cleared the delegate while the service allocation stayed bound. The operator then removed the service consumer, unbound the allocation and confirmed physical member release. The idle check at release showed zero memory use, zero utilization and no compute process. A later host observation showed 4 MiB in use with zero utilization and no listed compute process. This checks mapping, contention and cleanup. The reserved job was cancelled before execution. No scoring or clock changes were attempted.
+
+The simulated provider additionally tested reserved priority over a queued worker, isolation across registrations with identical keys, pending cleanup after active withdrawal, a stale mapping, provider restart and continued service scheduling. Those fault cases are separate from the physical result.
+
 ## CPU role and capacity verification on 2026-12-28
 
 Both checks ran on a Linux x86-64 Docker host with the same agent and report image IDs. The release contained 46 verified wheels for Linux x86-64 and ARM64. Each container used its installed packages. The [report runbook](../../examples/report-debate/README.md) describes the release and build procedure.

@@ -36,6 +36,9 @@ class _Runtime:
             "boot": "test",
             "started_at": "2025-01-01T00:00:00Z",
             "group": "test",
+            "devices": [{"Driver": "nvidia", "DeviceIDs": [self.device]}]
+            if hasattr(self, "device")
+            else [],
         }
 
     def member(self, identity: Document, pid: int, uid: int) -> bool:
@@ -156,7 +159,10 @@ def test_generic_provider_excludes_native_writer_and_recovers() -> None:
             server.close()
 
 
-def test_reserved_job_claim_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("independent", [False, True])
+def test_reserved_job_claim_and_retry(
+    monkeypatch: pytest.MonkeyPatch, independent: bool
+) -> None:
     """Exercise the real scoped job scheduler with one simulated device."""
     from heming_resource_gpu.host.jobs import read, write
     from heming_resource_gpu.host.profiles import ExecutionProfile
@@ -200,28 +206,38 @@ def test_reserved_job_claim_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
                     "outputs": ["output.json"],
                 }
             )
+            from heming_resource_gpu.host.contracts import Allocation, fingerprint
+
+            selected = {
+                "version": "v1",
+                "uuids": [gpu],
+                "pins": {} if independent else {gpu: {"role": "reserved"}},
+            }
+            owner: Document = (
+                {
+                    "service_role": "renderer",
+                    "allocation_digest": fingerprint(
+                        Allocation.model_validate(selected).model_dump()
+                    ),
+                }
+                if independent
+                else {"fleet_id": "fleet", "run_id": "run1", "worker_uid": 20002}
+            )
             host.call(
                 "register",
                 version="v1",
-                fleet_id="fleet",
-                run_id="run1",
+                **owner,
                 service_uid=os.getuid() or 20003,
-                worker_uid=20002,
                 image="sha256:" + "a" * 64,
                 network="fleet-run1",
                 exchange=str(exchange),
                 mounts={"/run/heming/exchange": [str(exchange), False]},
                 profiles={"task": profile.to_dict()},
             )
-            selected = {
-                "version": "v1",
-                "uuids": [gpu],
-                "pins": {gpu: {"role": "reserved"}},
-            }
             receipt = host.call(
                 "bind", **BindRequest.select(selected, inventory.call("status"))
             )
-            assert receipt["visible"] == []
+            assert receipt["visible"] == ([gpu] if independent else [])
             scope = {"registration": "run1", "role": "renderer"}
             limit = ResourceLimit(
                 pool=receipt["allocation_id"],
@@ -258,8 +274,167 @@ def test_reserved_job_claim_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
                 "timeout_s": 60,
                 "wait_s": 0,
             }
+            if independent:
+                from heming.host_resources import Delegation
+                from heming_resource_gpu.host import identity
+
+                monkeypatch.setattr(_Runtime, "device", gpu, raising=False)
+                delegation = Delegation(
+                    owner="run1",
+                    allocation_generation=receipt["allocation_generation"],
+                    participation="first",
+                    units=[gpu],
+                    expires=time.time() + 400,
+                    worker_uids={"writer": 20002},
+                )
+                worker_limit = limit.model_copy(
+                    update={
+                        "role": "agent",
+                        "purpose": "compute",
+                        "delegation": delegation,
+                    }
+                )
+                for updates in (
+                    {"allocation_generation": 29},
+                    {"units": ["GPU-00000000-0000-0000-0000-000000000099"]},
+                    {"expires": 1.0},
+                ):
+                    with pytest.raises(ResourceError):
+                        resource_call(
+                            server.admin,
+                            "register",
+                            registration="forged",
+                            role="agent",
+                            limits=[
+                                {
+                                    **worker_limit.model_dump(),
+                                    "delegation": {
+                                        **delegation.model_dump(),
+                                        **updates,
+                                    },
+                                }
+                            ],
+                        )
+                delegates = {}
+                for run, cid in (("a", "c"), ("b", "d"), ("c", "e")):
+                    params = {"registration": run, "role": "agent"}
+                    resource_call(
+                        server.admin,
+                        "register",
+                        limits=[
+                            {
+                                **worker_limit.model_dump(),
+                                "delegation": {
+                                    **delegation.model_dump(),
+                                    "participation": run,
+                                },
+                            }
+                        ],
+                        **params,
+                    )
+                    resource_call(
+                        server.admin,
+                        "attach",
+                        generation=1,
+                        service_uid=os.getuid(),
+                        container_id=cid * 64,
+                        **params,
+                    )
+                    delegates[run] = HostClient(
+                        socket_dir(server.admin, run, "agent") / "host.sock",
+                        run,
+                        1,
+                        role="agent",
+                        purpose="compute",
+                    )
+                assert delegates["a"].call("resource.status")["gpus"][0]["uuid"] == gpu
+                with pytest.raises(HostError):
+                    host.call(
+                        "unbind",
+                        allocation_id=receipt["allocation_id"],
+                        allocation_generation=receipt["allocation_generation"],
+                    )
+                monkeypatch.setattr(
+                    identity, "inspect_container", lambda cid: {"Id": cid}
+                )
             opened = client.call("job.open", job_id="frame1", **payload)
             assert opened["gpu_uuid"] == gpu
+            if independent:
+                assert delegates["a"].call("resource.status")["leases"] == []
+                monkeypatch.setattr(
+                    pool.runtime, "resolve", lambda attachment, uid, peer: peer["pid"]
+                )
+                anchor = pool.state._resolve_process_anchor
+                monkeypatch.setattr(
+                    pool.state,
+                    "_resolve_process_anchor",
+                    lambda req: (
+                        (
+                            req.peer_host_pid,
+                            1,
+                            "test",
+                            "docker:" + chr(req.peer_host_pid) * 64,
+                            (req.peer_host_pid, 1),
+                        )
+                        if req.peer_host_pid
+                        else anchor(req)
+                    ),
+                )
+                monkeypatch.setattr(pool.state, "_worker_exited", lambda lease: False)
+                until = time.time() + 50
+                for run, cid in (("a", "c"), ("b", "d")):
+                    claim: Document = {
+                        "gpus": 1,
+                        "holder": "writer",
+                        "window_id": "work",
+                        "control_epoch": 0,
+                        "authorized_until": until,
+                        "queue_deadline": until,
+                        "peer": {
+                            "pid": ord(cid),
+                            "start_ticks": 1,
+                            "boot_id": "test",
+                            "namespace": None,
+                        },
+                    }
+                    first = delegates[run].call(
+                        "resource.claim", request_id="identical", **claim
+                    )
+                    assert first["code"] == 202
+                    assert len(pool.state.get_queue()["queue"]) == (
+                        1 if run == "a" else 2
+                    ), first
+                    again = delegates[run].call(
+                        "resource.claim", request_id="identical", **claim
+                    )
+                    assert again["data"]["lease_id"] == first["data"]["lease_id"]
+                for delegate in (delegates["a"], delegates["b"]):
+                    assert len(delegate.call("resource.queue")["queue"]) == 1
+                assert len(pool.state.get_queue()["queue"]) == 2
+                delegates["b"].call("resource.withdraw", windows=["work"])
+                assert not delegates["b"].call("resource.queue")["queue"]
+                assert len(pool.state.get_queue()["queue"]) == 1
+                with pytest.raises(HostError):
+                    delegates["a"].call(
+                        "resource.claim",
+                        request_id="forged",
+                        gpus=1,
+                        holder="writer",
+                        gpu_ids=["foreign"],
+                        authorized_until=time.time() + 10,
+                        window_id="work",
+                    )
+                resource_call(
+                    server.admin, "revoke", registration="a", role="agent", generation=1
+                )
+                assert not resource_call(
+                    server.admin, "retire", registration="a", role="agent"
+                )["retired"]
+                monkeypatch.setattr(identity, "inspect_container", lambda cid: None)
+                assert resource_call(
+                    server.admin, "retire", registration="a", role="agent"
+                )["retired"]
+                assert len(host.call("status")["physical"]["leases"]) == 1
             assert opened["lease_id"] == "reserved-" + opened["session_id"]
             retry = client.call("job.open", job_id="frame1", **payload)
             assert retry["lease_id"] == opened["lease_id"]
@@ -276,13 +451,80 @@ def test_reserved_job_claim_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
                 == "failed"
             )
             assert host.call("status")["physical"]["leases"] == []
+            if independent:
+                worker = delegates["c"]
+                params = {"registration": "c", "role": "agent"}
+                with pytest.raises(HostError):
+                    worker.call(
+                        "resource.claim",
+                        request_id="expired",
+                        **{**claim, "authorized_until": delegation.expires + 1},
+                    )
+                active = worker.call(
+                    "resource.claim",
+                    request_id="slot",
+                    **{**claim, "peer": {**claim["peer"], "pid": ord("e")}},
+                )
+                assert active["code"] == 200, active
+                assert worker.call(
+                    "resource.heartbeat",
+                    lease_id=active["data"]["lease_id"],
+                    caller_id="writer",
+                    from_admin=False,
+                )["alive"]
+                with monkeypatch.context() as patch:
+                    patch.setattr(pool.state, "reconcile_returns", lambda: None)
+                    patch.setattr(
+                        identity, "inspect_container", lambda cid: {"Id": cid}
+                    )
+                    resource_call(server.admin, "revoke", generation=1, **params)
+                    with pytest.raises(ResourceError):
+                        resource_call(
+                            server.admin,
+                            "attach",
+                            generation=2,
+                            container_id="f" * 64,
+                            service_uid=os.getuid(),
+                            **params,
+                        )
+                    assert not resource_call(server.admin, "retire", **params)[
+                        "retired"
+                    ]
+                    patch.setattr(identity, "inspect_container", lambda cid: None)
+                    assert not resource_call(server.admin, "retire", **params)[
+                        "retired"
+                    ]
+                    assert (
+                        pool.state.physical_evidence()[gpu]["cleanup"] == "unverified"
+                    )
+                pool.state.reconcile_returns()
+                assert resource_call(server.admin, "retire", **params)["retired"]
+                assert not pool.state.get_status()["leases"]
             # An explicit queue deadline opts into durable, nonblocking opens.
             assert provider.durable_job_queue
             pool.state.fence_gpu(gpu, "operator")
+            if independent:
+                assert (
+                    delegates["b"].call(
+                        "resource.claim",
+                        request_id="compete",
+                        **{
+                            **claim,
+                            "window_id": "again",
+                            "peer": {**claim["peer"], "pid": ord("d")},
+                        },
+                    )["code"]
+                    == 202
+                )
             queued = {**payload, "queue_deadline": time.time() + 60}
             for job in ("first", "second", "third", "second"):
                 with pytest.raises(HostError, match="deferred"):
                     client.call("job.open", job_id=job, **queued)
+            if independent:
+                assert [r["role"] for r in pool.state.get_queue()["queue"]] == [
+                    "reserved"
+                ] * 3 + ["agent"]
+                delegates["b"].call("resource.withdraw", windows=["again"])
             original = pool.state.get_queue()["queue"]
             assert len(original) == 3
             assert all(
@@ -299,6 +541,14 @@ def test_reserved_job_claim_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
             with pytest.raises(HostError, match="deferred"):
                 client.call("job.open", job_id="first", **queued)
             assert pool.state.get_queue()["queue"] == original
+            if independent:
+                assert delegates["b"].call("resource.queue")["queue"] == []
+                resource_call(
+                    server.admin, "revoke", registration="b", role="agent", generation=1
+                )
+                assert resource_call(
+                    server.admin, "retire", registration="b", role="agent"
+                )["retired"]
             assert client.call("job.cancel_pending", job_id="second", **queued) == {
                 "cancelled": True
             }

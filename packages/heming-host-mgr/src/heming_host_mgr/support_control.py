@@ -195,6 +195,10 @@ def _publish(dep: Deployment, state: Object) -> None:
         else:
             grant(path, uid, 4)
     synchronize_control(dep, state, control)
+    if desired != "active":
+        from .service_enrollment import synchronize
+
+        synchronize(dep, only_hold=True)
 
 
 def _kickoff(
@@ -406,6 +410,12 @@ def _communications(
 
 def _transition(dep: Deployment, args: argparse.Namespace, path: Path) -> Object:
     if args.action == "deadline":
+        plan = dep.run / "run-service/plan.json"
+        require(
+            not plan.exists()
+            or not json.loads(plan.read_bytes())["config"].get("participation"),
+            "enrolled run cutoff is pinned",
+        )
         return support_deadline.control(dep, path, args)
     pending = support_deadline.refresh(dep, path)
     if pending is not None:
@@ -640,6 +650,15 @@ def main(argv: list[str] | None = None) -> int:
             from .wave import dispatch
 
             result = dispatch(dep, result)
+        if (
+            args.action in ("kickoff", "continue")
+            and result.get("outcome") != "incomplete"
+        ):
+            from .service_enrollment import synchronize
+
+            with (args.run_dir / "support/operator.lock").open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                synchronize(dep)
         print(json.dumps(result, sort_keys=True))
         return 1 if result.get("outcome") == "incomplete" else 0
     except (

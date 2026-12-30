@@ -61,6 +61,15 @@ class Operations:
             role: TaskClient(Path(path), self.registration, role)
             for role, path in binding.get("task_clients", {}).items()
         }
+        self.external = self.runtime.external
+        self.binding = binding
+        if self.external and (
+            not binding.get("service_client")
+            or not binding.get("service_registration")
+            or not binding.get("service_participation")
+            or self.clients
+        ):
+            raise ValueError("missing enrolled client")
         self.worker: Any = None
         attachment = binding.get("resource_attachment", {})
         if placement := attachment.get("placement"):
@@ -127,7 +136,7 @@ class Operations:
     def _view(self, row: Row) -> Row:
         return {
             k: row[k]
-            for k in ("name", "target", "state", "result", "deadline")
+            for k in ("name", "target", "state", "result", "deadline", "handle")
             if k in row
         }
 
@@ -187,6 +196,62 @@ class Operations:
                     for k, v in result.items()
                     if k in {"state", "lease_id", "deadline"}
                 }
+            elif self.external:
+                from heming.service_protocol import call, client_file
+
+                try:
+                    cfg = client_file(Path(self.binding["service_client"]))
+                    if (
+                        cfg["scope"]["registration"]
+                        != self.binding["service_registration"]
+                        or cfg["scope"]["revision"]
+                        != self.external.declaration.revision
+                        or cfg["scope"]["participant"]
+                        != self.binding["service_participation"]
+                        or cfg["grant"]["id"] != self.binding["service_participation"]
+                        or cfg["grant"]["kind"] != "organization"
+                        or cfg["grant"]["subject"] != self.registration
+                        or cfg["grant"]["revision"] != self.revision
+                        or cfg["grant"]["generation"] != self.binding["generation"]
+                    ):
+                        raise PermissionError("invalid client")
+                    if payload is None:
+                        reply = call(cfg, "result", actor=member, key=key)
+                        if (
+                            reply["state"] == "unknown"
+                            and retry is not None
+                            and time.time() < row["deadline"]
+                            and self._eligible(member, row["window"])
+                        ):
+                            return self._dispatch(
+                                key, row, op, payload=retry, window=row["window"]
+                            )
+                    else:
+                        reply = call(
+                            cfg,
+                            "request",
+                            actor=member,
+                            key=key,
+                            operation=op.name,
+                            target=row["target"],
+                            input=payload,
+                        )
+                    if reply["state"] != "done":
+                        pending = {
+                            **row,
+                            "state": "pending" if reply.get("handle") else "uncertain",
+                        }
+                        if "handle" in reply:
+                            pending["handle"] = reply["handle"]
+                        self._save(key, pending)
+                        return self._view(pending)
+                    result = reply["result"]
+                except PermissionError:
+                    if payload is not None:
+                        self._save(key, {**row, "state": "denied"})
+                    raise StateError(403, "operation_denied") from None
+                except (OSError, ValueError) as exc:
+                    raise ConnectionError("service unavailable") from exc
             else:
                 client = self.clients[op.service]
                 scope = {"member": member, "target": row["target"], "key": key}
@@ -227,8 +292,12 @@ class Operations:
             raise StateError(409, "stale_operation")
         if row["state"] == "returning":
             return self._release(key, row)
-        if row["state"] in ("intent", "uncertain") or (
-            op.service == "host" and row.get("result", {}).get("state") == "granted"
+        if (
+            (self.external and op.service != "host" and row["state"] == "settled")
+            or row["state"] in ("intent", "uncertain", "pending")
+            or (
+                op.service == "host" and row.get("result", {}).get("state") == "granted"
+            )
         ):
             return self._dispatch(key, row, op, retry=retry)
         return self._view(row)
@@ -266,7 +335,7 @@ class Operations:
         )
 
     def unresolved(self) -> int:
-        """Reconcile unacknowledged requests for operator inspection and drain."""
+        """Reconcile run-owned work. Independent effects settle under the service receipt."""
         with self.lock:
             pending = 0
             if self.worker:
@@ -275,6 +344,7 @@ class Operations:
             return pending + sum(
                 self._recover(k, r)["state"] != "settled"
                 for k, r in self.store.documents(_KIND).items()
+                if not self.external or self.operations[r["name"]].service == "host"
                 if r["state"] in ("intent", "uncertain", "returning")
                 or (
                     r.get("result", {}).get("state") == "granted"
@@ -301,7 +371,7 @@ class Operations:
                         if (
                             self.host is None
                             if op.service == "host"
-                            else op.service not in self.clients
+                            else not self.external and op.service not in self.clients
                         ):
                             access = "unavailable"
                     available[name] = {

@@ -57,6 +57,14 @@ def bind_resources(
             or not 0 < quantity <= limit.quantity
         ):
             raise ResourceError("host resource policy mismatch")
+        if grant := limit.delegation:
+            require(
+                need.role == "agent"
+                and projection
+                and projection.device_ids == grant.units
+                and limit.quantity == quantity == len(set(grant.units)),
+                "delegation device mismatch",
+            )
         used.add(key)
         require(target.host_admin_socket is not None, "missing host resource service")
         admin = checked_path(target.host_admin_socket or "")

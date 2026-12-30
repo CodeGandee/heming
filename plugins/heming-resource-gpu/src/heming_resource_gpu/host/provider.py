@@ -14,6 +14,7 @@ from heming.mgr.state import StateError
 
 from ..models import RESERVED_SLOT_NAME
 from ..telemetry import FakeGPUProvider
+from . import delegation
 from .authority import Authority, reservation_helper
 from .contracts import (
     Allocation,
@@ -107,25 +108,54 @@ class GpuHostProvider:
     ) -> Iterator[tuple[Pool, Document, tuple[str, ...]]]:
         authority = self.authority
         with authority.lock:
-            record = authority.records()[registration]
+            grant = limit.delegation
+            owner = grant.owner if grant else registration
+            record = authority.records()[owner]
+            service_role = record["registration"].get("service_role")
+            if grant:
+                if (
+                    not service_role
+                    or limit.role != "agent"
+                    or owner == registration
+                    or grant.allocation_generation
+                    != record.get("allocation_generation")
+                    or len(set(grant.units)) != len(grant.units)
+                ):
+                    raise PermissionError
+            elif service_role and limit.role != service_role:
+                raise PermissionError
             if (
                 record.get("allocation_id") != limit.pool
                 or record.get("attachment")
                 or record.get("qualification_parent")
-                or registration in authority.transferring
-                or not authority.scope(authority.pool(registration, record))
+                or owner in authority.transferring
+                or not authority.scope(authority.pool(owner, record))
             ):
                 raise PermissionError
             placement = parse_contract(Allocation, record["allocation"]).placement()
             units = placement.workers if limit.role == "agent" else placement.reserved
+            if grant:
+                if not set(grant.units) <= set(units):
+                    raise PermissionError
+                units = tuple(grant.units)
             if limit.quantity != len(units):
                 raise PermissionError
-            pool = authority.pool(registration, record)
+            pool = authority.pool(owner, record)
             pool.enter()
         try:
             yield pool, record, units
         finally:
             pool.leave()
+
+    def consumer_event(
+        self, action: str, binding: Document, limit: ResourceLimit
+    ) -> None:
+        """Persist delegation independently of the agent container generation."""
+        with (
+            self.authority.lock,
+            self._pool(binding["registration"], limit) as (pool, _, _),
+        ):
+            delegation.event(self.authority, pool, action, binding, limit)
 
     def available(self, registration: str, limit: ResourceLimit) -> int:
         """Count only role-eligible units from the physical scheduler."""
@@ -145,6 +175,8 @@ class GpuHostProvider:
     def released(self, registration: str, limit: ResourceLimit) -> bool:
         """Require operator confirmation of native unbinding after job cleanup."""
         with self.authority.lock:
+            if limit.delegation:
+                return delegation.released(self.authority, registration, limit)
             record = self.authority.records()[registration]
             return bool(
                 record.get("allocation_id") == limit.pool
@@ -207,6 +239,20 @@ class GpuHostProvider:
         ):
             raise PermissionError
         with self._pool(req.registration, limit) as (pool, record, units):
+            if limit.delegation:
+                req, uid = delegation.translate(
+                    self.authority, pool, limit, req, binding
+                )
+                record = {
+                    **record,
+                    "consumer": req.registration,
+                    "registration": {**record["registration"], "worker_uid": uid},
+                }
+            elif (
+                record["registration"].get("service_role")
+                and binding["service_uid"] != record["registration"]["service_uid"]
+            ):
+                raise PermissionError
             if limit.role == "agent":
                 if req.operation not in {
                     "resource.status",
@@ -304,6 +350,8 @@ class GpuHostProvider:
                 )
                 if limit.role == "agent":
                     self._visible(req.operation, result, units)
+                    if limit.delegation:
+                        result = delegation.visible(pool, req, result, limit.delegation)
                 return {"result": result}
             except StateError as exc:
                 return {"error": exc.error_code, "status": exc.status_code}

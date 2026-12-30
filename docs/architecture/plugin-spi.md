@@ -230,3 +230,26 @@ Pin each service's protocol independently of its image. The protected `worker_cl
 Declare a portable minimum through `ResourceNeed.quantity`. Fixed needs retain their original behavior. Set `sizing` to `placement` for host-derived capacity or `optional-placement` when the role can operate without that resource. The protected `resource_placements` map carries a version 1 projection per role with kind and quantity. Each operator ceiling must cover the projected width. Omit the optional projection and its limits together to leave the role without a socket.
 
 Only the agent role can receive a nonempty `device_ids` list. The role must select an approved resource entry point matching the kind. Its `device_projection_v1` supplies creation arguments, the exact Docker request and a visibility probe executed as each worker before attachment and during recovery. The run manager opens the backend's `worker_adapter_v1` with the scoped host connection, generation, placement permissions and guidance service. An active managed worker claim blocks new mediated task work until return. The host owns physical arbitration and pending claims across service retries.
+
+## Independent task deployments
+
+A task plugin can declare a service before any fleet exists. Pass `ServiceDefinition(kind="trial", spec={})` to `service_declaration(plugin, definition)`. The optional `declare_service` hook returns a `ServiceContract` with an admission role, service graph, approved extensions, logical provider and resource needs, client versions and operation schemas. A minimal service with no participant actions can declare its role as follows.
+
+```python
+from heming.plugins import ServiceContract, ServiceDefinition, TaskServiceSpec
+
+def declare_service(definition: ServiceDefinition) -> ServiceContract:
+    return ServiceContract(
+        admission="board",
+        services=[TaskServiceSpec(role="board", image_key="board", protocol="v1")],
+        operations=[],
+    )
+```
+
+The revision covers normalized inputs, provider kinds, service policy and the entire contract. Instance, placement and participant identities are resolved separately. Existing tasks can omit this hook.
+
+Set `task.external.reference` in a fleet and optionally set `task.external.providers` and `task.external.policy`. In `declare_runtime` supply `ExternalService.resolve(self, context.task)` as the runtime's `external` field. Return only consumer extensions, worker resource needs, compatible clients and operation grants for expanded members. Use the service's operation schemas unchanged. The run revision covers this binding and roster. Service roles and host requests belong to the service plan.
+
+The admission role runs the [durable service protocol](../../src/heming/service_state.py). Implement `Driver.prepare(operation, participant, actor, target, data)` to check the authenticated enrollment, source and immutable content. Two organizations can have actors with the same name. Use the provided enrollment when checking source ownership. Return a private JSON snapshot or a durable immutable reference. Admission checks run again after preparation. Leave billing and execution until after acceptance.
+
+Implement `Driver.settle(job, recover=...)` to submit or reconcile work under the original handle, participant and deadline. Return a schema-checked public result on completion or `None` while pending. A lost reply can cause a repeat with `recover=True`. Look up the effect by handle before any retry. The [report driver](../../plugins/heming-task-report/src/heming_task_report/independent.py) stores its publication and outcome together. A remote evaluator needs equivalent deduplication in its own durable store.

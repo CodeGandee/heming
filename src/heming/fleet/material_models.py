@@ -17,6 +17,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
+from heming.plugins.tasks import ServiceReference
 from heming.python_env import Identifier
 
 from .guidance_composition import AgentGuide, GuidancePath
@@ -514,6 +515,9 @@ class TaskAssignment(_Strict):
 
     kind: _Name = "general"
     task_id: _Name
+    external: ServiceReference | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     guidance: GuidancePath
     spec: dict[str, Any] = Field(default_factory=dict)
 
@@ -535,6 +539,9 @@ class FrozenTaskAssignment(_Strict):
 
     kind: _Name = "general"
     task_id: _Name
+    external: ServiceReference | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     guidance_sha256: _Digest
     spec: dict[str, Any] = Field(default_factory=dict)
 

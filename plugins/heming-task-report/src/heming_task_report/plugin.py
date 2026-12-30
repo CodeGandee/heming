@@ -6,8 +6,12 @@ from typing import Any
 from heming.plugins import (
     BaseTaskPlugin,
     ExtensionRef,
+    ExternalService,
     OperationSpec,
     ResourceNeed,
+    ServiceContract,
+    ServiceDefinition,
+    ServiceOperation,
     TaskBindingContext,
     TaskRuntimeSpec,
     TaskServiceSpec,
@@ -50,6 +54,61 @@ class ReportTask(BaseTaskPlugin):
             raise ValueError("invalid report mode or slot")
         return dict(task_spec)
 
+    def declare_service(self, definition: ServiceDefinition) -> ServiceContract:
+        """Describe the independent board without inventing a publishing member."""
+        return ServiceContract(
+            admission="report",
+            extensions=[
+                ExtensionRef(
+                    group="heming.tasks",
+                    name="report",
+                    distribution="heming-task-report",
+                    version="0.1.0",
+                )
+            ],
+            clients={"operations": "v1"},
+            services=[
+                TaskServiceSpec(
+                    role="report",
+                    image_key="report",
+                    protocol="v2",
+                    volumes=["reports"],
+                )
+            ],
+            resources=[
+                ResourceNeed(role="report", kind="slot", purpose="publish", quantity=1)
+            ]
+            if definition.spec.get("slot")
+            else [],
+            operations=[
+                ServiceOperation(
+                    name="report.read",
+                    service="report",
+                    action="read",
+                    access="mediated",
+                    target_type="shared",
+                    mutating=False,
+                    input_schema=SCHEMA,
+                    result_schema={
+                        **SCHEMA,
+                        "properties": {"reports": {"type": "array"}},
+                    },
+                ),
+                ServiceOperation(
+                    name="report.publish",
+                    service="report",
+                    action="publish",
+                    access="mediated",
+                    target_type="shared"
+                    if definition.spec["mode"] == "cooperative"
+                    else "team",
+                    mutating=True,
+                    input_schema=REPORT,
+                    result_schema=RESULT,
+                ),
+            ],
+        )
+
     def declare_runtime(self, context: TaskBindingContext) -> TaskRuntimeSpec:
         """Resolve representatives from the selected organization."""
         shared = context.task["spec"]["mode"] == "cooperative"
@@ -65,6 +124,23 @@ class ReportTask(BaseTaskPlugin):
             != {ts[0] for ts in grants.values()}
         ):
             raise ValueError("missing publishing representative")
+        if context.task.get("external"):
+            ext = ExternalService.resolve(self, context.task)
+            contract = ext.declaration.contract
+            return TaskRuntimeSpec(
+                external=ext,
+                extensions=contract.extensions,
+                clients=contract.clients,
+                operations=[
+                    OperationSpec(
+                        **op.model_dump(),
+                        targets=grants
+                        if op.mutating
+                        else {m: ["board"] for m in context.members},
+                    )
+                    for op in contract.operations
+                ],
+            )
         return TaskRuntimeSpec(
             extensions=[
                 ExtensionRef(

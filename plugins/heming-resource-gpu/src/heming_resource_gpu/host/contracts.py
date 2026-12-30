@@ -170,11 +170,20 @@ class WebsearchBinding(_Payload):
 class Registration(Contract):
     """Immutable operator-approved identities and host mount contract."""
 
-    fleet_id: Identifier
-    run_id: Identifier
+    fleet_id: Identifier | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    run_id: Identifier | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    service_role: Identifier | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     operator_probe: bool = False
     service_uid: int = Field(gt=0)
-    worker_uid: int = Field(gt=0)
+    worker_uid: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     image: str = Field(pattern=r"^(?:[a-zA-Z0-9./:_-]+@)?sha256:[a-f0-9]{64}$")
     network: Identifier
     support_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -196,6 +205,8 @@ class Registration(Contract):
         """Allow only this run's worker paths and declared Pixi mounts in ~/heming-space."""
         path = Path(target)
         if path.parts[1:2] != ("home",) or path.parts[3:4] != ("heming-space",):
+            return False
+        if not self.fleet_id or not self.run_id:
             return False
         space = Path(*path.parts[:4])
         run = space / "fleets" / self.fleet_id / "runs" / self.run_id
@@ -226,6 +237,8 @@ class Registration(Contract):
         if list(self.python_projects.values()).count("per-run") > 1:
             raise ValueError("multiple run-owned Pixi projects")
         for directory, scope in self.python_projects.items():
+            if not self.fleet_id or not self.run_id:
+                raise ValueError("worker project without a run")
             root = Path(directory)
             owner = self.fleet_id if scope != "cross-fleet" else None
             dedicated = directory in self.mounts
@@ -339,6 +352,22 @@ class Registration(Contract):
             )
         ):
             raise ValueError("incomplete hardware qualification")
+        if self.service_role is None:
+            if not self.fleet_id or not self.run_id or not self.worker_uid:
+                raise ValueError("incomplete run registration")
+        elif (
+            self.service_role in {"agent", "host", "admin", "support"}
+            or self.fleet_id
+            or self.run_id
+            or self.operator_probe
+            or self.worker_uid
+            or self.websearch_binding
+            or self.python_projects
+            or not self.profiles
+            or set(self.mounts) != {"/run/heming/exchange"}
+            or not self.allocation_digest
+        ):
+            raise ValueError("invalid independent service registration")
         if self.worker_uid == self.service_uid:
             raise ValueError("service and worker identities overlap")
         if self.mounts.get("/run/heming/exchange") != (self.exchange, False):

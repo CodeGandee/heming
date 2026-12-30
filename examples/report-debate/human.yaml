@@ -1,0 +1,10 @@
+id: reviewer
+kind: human
+subject: reviewer
+uid: REPLACE_WITH_CLIENT_UID
+expires: REPLACE_WITH_ABSOLUTE_UNIX_TIME
+grants:
+  report.publish:
+    reviewer: [review]
+  report.read:
+    reviewer: [board]

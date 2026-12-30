@@ -760,6 +760,9 @@ def _down(dep: Deployment, deadline: float, evidence: Path) -> Object:
 
     if "registration_retirement" not in state:
         cutoff = _cutoff(dep, deadline)
+        require(state.get("cutoff", cutoff) == cutoff, "changed closeout evidence")
+        state["cutoff"] = cutoff
+        persist()
         _manager_idle(dep, deadline)
         if dep.request.agents and "task_drain" not in state:
             from .role_lifecycle import operate
@@ -774,6 +777,11 @@ def _down(dep: Deployment, deadline: float, evidence: Path) -> Object:
                 deadline=deadline,
             )
             require(deployment["drained"], "pending task receipts")
+            if "detachment" in deployment:
+                require(
+                    deployment["detachment"]["revoked"], "pending service detachment"
+                )
+                state["service_detachment"] = deployment["detachment"]
             state["task_drain"] = {
                 name: {"generation": role["generation"], "settled": role.get("drained")}
                 for name, role in deployment["roles"].items()
@@ -794,8 +802,6 @@ def _down(dep: Deployment, deadline: float, evidence: Path) -> Object:
             all(finding.passed for finding in hook_findings),
             "closeout audit hook failed",
         )
-        require(state.get("cutoff", cutoff) == cutoff, "changed closeout evidence")
-        state["cutoff"] = cutoff
         if hook_findings:
             state["audit_findings"] = [f.to_dict() for f in hook_findings]
         persist()

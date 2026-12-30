@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -169,11 +170,11 @@ def test_registry_scoped_task_exports(tmp_path: Path) -> None:
             }
         )
         resolve_roles(target, cfg, {"git": {}}, credentials, raw)
-        request = SimpleNamespace(
+        request = Mock(
             extensions=raw["extensions"], services={"git": {}}, registration_id=reg
         )
         (root / "env-mgr").mkdir()
-        paths = SimpleNamespace(
+        paths = Mock(
             registration_id=reg,
             state=root / "env-mgr",
             data=root,
@@ -185,11 +186,11 @@ def test_registry_scoped_task_exports(tmp_path: Path) -> None:
 
         c.save(root / "registration.json", {"credentials": {ref: digest(path)}})
         path.rename(root / "secrets" / ref)
-        session = Session(request, paths, None, "prepare", SimpleNamespace(scope="run"))
+        session = Session(request, paths, Mock(), "prepare", Mock(scope="run"))
         reconcile_task_grants(session)
         del cfg["registration"]
         roles = c.Registration.model_validate(cfg).roles
-        dep = SimpleNamespace(
+        dep = Mock(
             request=request,
             partitions=lambda root=root: [
                 SimpleNamespace(registration=root, service_names={"git"})
@@ -200,11 +201,13 @@ def test_registry_scoped_task_exports(tmp_path: Path) -> None:
         assert json.loads(path.read_bytes()) == proof
         assert os.getxattr(path, ACCESS) == operator_acl(6, {20003: 4})
         assert not (Path(roles["agent"].mounts[TASK_PATH][0]) / path.name).exists()
-        instances.append((session, root / "env-mgr/task-grants/archive/git.json"))
+        instances.append(
+            (session, root / "env-mgr/task-grants/archive/git.json", paths)
+        )
     instances[0][0].command = "retire"
     reconcile_task_grants(instances[0][0])
     assert not instances[0][1].exists() and instances[1][1].exists()
-    instances[1][0].paths.registration_id = REG
+    instances[1][2].registration_id = REG
     with pytest.raises(Blocked):
         reconcile_task_grants(instances[1][0])
 
@@ -235,7 +238,7 @@ class _Docker:
             return json.dumps([{"Id": args[2], "Config": {}}])
         if args[0] == "network":
             if args[1] == "inspect":
-                members = {
+                members: Doc = {
                     i: {} for i, obj in self.live.items() if obj["State"]["Running"]
                 }
                 if self.unknown:
@@ -278,7 +281,14 @@ class _Docker:
                 args[i + 1].split("=", 1) for i, s in enumerate(args) if s == "--label"
             )
             role = labels["heming.role"]
-            plan = c.Registration.model_validate(config).roles[role]
+            from heming_host_mgr.role_plan import ServiceLayout
+
+            layout = (
+                ServiceLayout.model_validate(config)
+                if "admission" in config
+                else c.Registration.model_validate(config)
+            )
+            plan = layout.roles[role]
             self.counter += 1
             cid = f"{self.counter:064x}"
             self.live[cid] = {
@@ -304,7 +314,7 @@ class _Docker:
                     "Memory": plan.memory_mb * 1024 * 1024,
                     "NanoCpus": plan.cpus * 10**9,
                     "PidsLimit": plan.pids,
-                    "Tmpfs": c.run_tmpfs(c.Registration.model_validate(config), role),
+                    "Tmpfs": c.run_tmpfs(layout, role),
                     "NetworkMode": network,
                 },
                 "Mounts": [
@@ -375,6 +385,7 @@ def test_exact_role_capabilities(
         )
         host["CapAdd"] = expected
         c.validate_container(obj, reg, REG, 1, role=role)
+        unexpected: object
         for unexpected in ([*expected, "CAP_NET_ADMIN"], [*expected, None], {}):
             host["CapAdd"] = unexpected
             with pytest.raises(ValueError, match="hardening"):
@@ -1003,3 +1014,14 @@ def test_worker_projection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(c, "docker", lambda *args: "unit-a\nunit-c")
     with pytest.raises(ValueError, match="identity drift"):
         c.verify_visible(reg, "agent", cid)
+
+
+def test_role_graph_owner() -> None:
+    from heming_host_mgr.role_plan import RolePlan
+
+    role = RolePlan(image=IMAGES[0], uid=20003, mounts={})
+    assert startup_order({"board": role}, service=True) == ["board"]
+    with pytest.raises(ValueError):
+        startup_order({"board": role})
+    with pytest.raises(ValueError):
+        startup_order({"agent": role}, service=True)

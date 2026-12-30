@@ -73,9 +73,14 @@ class RolePlan(BaseModel):
         return self
 
 
-def startup_order(roles: dict[str, RolePlan]) -> list[str]:
+def startup_order(roles: dict[str, RolePlan], *, service: bool = False) -> list[str]:
     """Return the dependency order, rejecting unknown roles and cycles."""
-    require("agent" in roles, "missing agent")
+    if service:
+        require(
+            bool(roles) and "agent" not in roles, "service requires only task roles"
+        )
+    else:
+        require("agent" in roles, "missing agent")
     for role, plan in roles.items():
         require(
             len(set(plan.dependencies)) == len(plan.dependencies)
@@ -87,6 +92,57 @@ def startup_order(roles: dict[str, RolePlan]) -> list[str]:
             {r: p.dependencies for r, p in sorted(roles.items())}
         ).static_order()
     )
+
+
+ENTRY_PATH = "/run/heming/participant"
+CONTROL_PATH = "/run/heming/service-control"
+
+
+class ServiceLayout(BaseModel):
+    """Only independently deployed service roles, with dedicated private mounts."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    network: str = Field(pattern=r"^heming-s-[a-z0-9.-]+$")
+    roles: dict[Role, RolePlan]
+    admission: Role
+
+    @model_validator(mode="after")
+    def verify(self) -> Self:
+        startup_order(self.roles, service=True)
+        require(self.admission in self.roles, "missing admission role")
+        reserved = {os.geteuid(), 20001, 20002}
+        paths: list[Path] = []
+        for role, plan in self.roles.items():
+            require(
+                role not in {"support", "host", "admin"} and plan.uid not in reserved,
+                "conflicting service account",
+            )
+            reserved.add(plan.uid)
+            expected = {STATE_PATH: False, TASK_PATH: True}
+            if role == self.admission:
+                expected.update({ENTRY_PATH: False, CONTROL_PATH: False})
+            if plan.resource:
+                require(
+                    plan.resource["role"] == role
+                    and not plan.resource.get("placement", {}).get("device_ids"),
+                    "invalid resource binding",
+                )
+                expected[RESOURCE_PATH] = True
+            require(
+                {k: v[1] for k, v in plan.mounts.items()} == expected,
+                "service mount mismatch",
+            )
+            for value, _ in plan.mounts.values():
+                path = checked_path(value)
+                require(
+                    not any(
+                        path.is_relative_to(other) or other.is_relative_to(path)
+                        for other in paths
+                    ),
+                    "shared service mount",
+                )
+                paths.append(path)
+        return self
 
 
 def check_roles(
@@ -194,8 +250,8 @@ def check_roles(
                 if (
                     name != other
                     or name != "agent"
-                    or dest in {RESOURCE_PATH, TASK_PATH}
-                    or previous in {RESOURCE_PATH, TASK_PATH}
+                    or dest in {RESOURCE_PATH, TASK_PATH, ENTRY_PATH}
+                    or previous in {RESOURCE_PATH, TASK_PATH, ENTRY_PATH}
                 ):
                     require(
                         not path.is_relative_to(existing)
@@ -215,6 +271,21 @@ def resolve_roles(
 ) -> Object:
     """Validate logical authorization and image choices without contacting services."""
     task = TaskRuntimeSpec.model_validate(cfg["task_runtime"])
+    require(
+        bool(task.external) == bool(target.participation),
+        "missing or unexpected external service",
+    )
+    participation: Object = {}
+    if target.participation and task.external:
+        from .service_enrollment import pin
+
+        participation["participation"] = pin(
+            target.participation,
+            task,
+            cfg["registration"],
+            cfg["task_revision"],
+            [a["agent_id"] for a in raw["agents"]],
+        )
     needs = {s.image_key: s.protocol for s in task.services}
     for service in task.services:
         require(
@@ -258,6 +329,24 @@ def resolve_roles(
             }
     if descriptors:
         raw.setdefault("extensions", {})["task_providers"] = descriptors
+    for limit in target.host_resources:
+        if delegation := limit.delegation:
+            from .support_access import WORKER_UID
+
+            users = target.worker_accounts.members
+            selected = participation.get("participation", {})
+            require(
+                limit.role == "agent"
+                and delegation.owner == selected.get("registration")
+                and delegation.participation == selected.get("id")
+                and delegation.expires <= selected["expires"]
+                and all(
+                    member in selected["members"]
+                    and actual == (users[member].uid if users else WORKER_UID)
+                    for member, actual in delegation.worker_uids.items()
+                ),
+                "unauthorized resource delegation",
+            )
     resources: Object = {}
     if task.resources:
         from .resource_plans import bind_resources
@@ -268,6 +357,7 @@ def resolve_roles(
         "task_runtime": task.model_dump(mode="json"),
         "task_revision": cfg["task_revision"],
         "resource_bindings": resources,
+        **participation,
     }
 
 
@@ -358,7 +448,12 @@ def project_roles(
         }
         task_uid += 1
     for name, plan in roles.items():
-        if services:
+        if task.external:
+            plan["mounts"][ENTRY_PATH] = [
+                str(checked_path(runtime["participation"]["entry"])),
+                True,
+            ]
+        if services or task.external:
             path = root / "tasks" / "access" / name
             role_directory(path, plan["uid"], 5, create=create)
             plan["mounts"][TASK_PATH] = [str(path), True]

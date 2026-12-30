@@ -1209,7 +1209,7 @@ class Pool:
                 validate_grant(
                     auth,
                     registration_id=self.name,
-                    run_id=raw["run_id"],
+                    run_id=self.name if raw.get("service_role") else raw["run_id"],
                     operation_id=payload.get("operation_id", ""),
                     purpose=payload["purpose"],
                     schedule_revision=raw["schedule_revision"],
@@ -1652,6 +1652,8 @@ class Pool:
         peer = data.pop("peer", None)
         if action == "resolve":
             lease = "worker-" + fingerprint([data["generation"], data["claim_id"]])
+            if consumer := record.get("consumer"):
+                lease = "worker-" + fingerprint([consumer, lease])
             return {
                 "data": self.state.get_lease(
                     lease, caller_id="recovery", from_admin=True
@@ -1700,8 +1702,11 @@ class Pool:
             pid = self.runtime.resolve(
                 attachment, record["registration"]["worker_uid"], peer
             )
+            physical_id = "worker-" + fingerprint([req.generation, req.request_id])
+            if consumer := record.get("consumer"):
+                physical_id = "worker-" + fingerprint([consumer, physical_id])
             return self._claim(
-                "worker-" + fingerprint([req.generation, req.request_id]),
+                physical_id,
                 fingerprint(req.payload),
                 replace(
                     claim,

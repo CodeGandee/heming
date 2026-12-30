@@ -12,6 +12,7 @@ from heming.commands import ManagerGroup, PublicError, commands, mount_cli_plugi
 
 from .containers import container
 from .resource_cli import resource
+from .service_cli import participant, task_service
 
 
 @click.group("heming-host-mgr", cls=ManagerGroup)
@@ -47,12 +48,16 @@ def run() -> None:
 
 
 @run.command("prepare-python")
-@click.option("--host-config",type=click.Path(path_type=Path),help="Use the protected account selection from this staging target.")
+@click.option(
+    "--host-config",
+    type=click.Path(path_type=Path),
+    help="Use the protected account selection from this staging target.",
+)
 @click.option("--run-dir", type=click.Path(path_type=Path), required=True)
 @click.option(
     "--json", "as_json", is_flag=True, help="Emit compact project identities."
 )
-def run_prepare_python(run_dir: Path, as_json: bool, host_config:Path|None) -> None:
+def run_prepare_python(run_dir: Path, as_json: bool, host_config: Path | None) -> None:
     """Install the bound per-run Pixi project and verify shared projects.
 
     Run after binding and before support stage. An identical retry verifies
@@ -70,7 +75,7 @@ def run_prepare_python(run_dir: Path, as_json: bool, host_config:Path|None) -> N
     from .support_inputs import Blocked
 
     try:
-        result = prepare_python(run_dir,host_config)
+        result = prepare_python(run_dir, host_config)
     except Blocked as exc:
         reason = str(exc)
         if not re.fullmatch(r"[a-zA-Z0-9_, -]{1,120}", reason):
@@ -210,6 +215,8 @@ commands(
 commands(operator, _provider, ["announce", "notice-status", "operator-inbox"])
 main.add_command(container)
 main.add_command(resource)
+main.add_command(task_service)
+main.add_command(participant)
 
 
 def mount_plugins() -> list[str]:

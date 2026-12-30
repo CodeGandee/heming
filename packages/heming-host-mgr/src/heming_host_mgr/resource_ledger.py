@@ -277,6 +277,12 @@ class ResourceLedger:
                 return _visible(record)
         raise KeyError
 
+    def _consumer_event(self, event: str, item: Document, grant: ResourceLimit) -> None:
+        hook = getattr(self._provider(grant.kind), "consumer_event", None)
+        if hook is None:
+            raise PermissionError
+        hook(event, item, grant)
+
     def admin(self, operation: str, params: Document) -> Document:
         """Operate pools or one consumer without exposing a host execution primitive."""
         if operation == "status" and not params:
@@ -295,6 +301,8 @@ class ResourceLedger:
             pools = self.store.documents("pools")
             for limit in req.limits:
                 _require(limit.role == req.role)
+                if limit.delegation:
+                    _require(limit.kind != "slot" and req.role == "agent")
                 if limit.kind != "slot":
                     self._provider(limit.kind).available(req.registration, limit)
                     continue
@@ -322,6 +330,9 @@ class ResourceLedger:
                 "active": False,
                 "retired": False,
             }
+            for grant in req.limits:
+                if grant.delegation:
+                    self._consumer_event("register", binding, grant)
             self.store.put_documents({("bindings", req.key): binding}, "registered")
             return binding
         scope = _Scope(registration=params["registration"], role=params["role"])
@@ -383,6 +394,12 @@ class ResourceLedger:
             self.sweep({scope.key})
         else:
             raise PermissionError
+        if operation in ("attach", "revoke"):
+            for raw in item["limits"].values():
+                if raw.get("delegation"):
+                    self._consumer_event(
+                        operation, item, ResourceLimit.model_validate(raw)
+                    )
         self.store.put_documents({("bindings", scope.key): item}, operation)
         return item
 

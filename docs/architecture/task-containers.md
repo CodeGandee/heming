@@ -80,3 +80,41 @@ Use the actual generation for each role. The example assumes only `report` was r
 ## Upgrade and rollback
 
 A v2 deployment requires a fresh binding, target validation and generation-one receipt. Stage a disposable run with matched releases and check each account and task requirement before switching new starts. An old plan, changed receipt digest or incompatible image must block activation. For rollback, select the prior compatible wheelhouse and images for fresh registrations only. Keep every active registration on its original release through verified cleanup. Preserve the host resource ledger and pending operations across either decision.
+
+## Service deployments with no agent
+
+Use a short private absolute state path outside the checkout. The [report example](../../examples/report-debate/README.md#start-with-a-human) supplies a definition, pinned host target template and participant grant. The service plan owns its own bridge, Docker roles, provider access, receipts, stores and clock. A fleet keeps its existing v2 plan unless its task selects an external service.
+
+The operator runs `heming-host-mgr task-service ACTION --state-dir PATH`. Use the following sequence.
+
+| Action | Required inputs and outcome |
+| --- | --- |
+| `plan`, `stage` | `--definition FILE --target FILE` checks exact task distribution, images, protocols, identities, resource ceilings and provider scopes. Only stage writes protected state. |
+| `start`, `status` | Check each generation, owner, private network, health, authorization, pending effects and capacity. Initial intake is closed. A busy slot can be healthy. Retry start with the same plan after partial creation. |
+| `enroll`, `participants`, `revoke` | Give `enroll` a human `--grant FILE --client-out FILE`. Inspect registration and charges privately. Revoke only the selected `--id ID`. Organization admission uses the protected run plan. |
+| `open`, `hold`, `resume` | Commit the configured window once. Holds stop admission while the original clock continues. A service cutoff applies even with no connected clients. |
+| `replace` | Use `--role NAME --generation NEXT` with the original store. Reissue the same client grants before reconnecting. A replacement keeps all decisions, charges and deadlines. |
+| `close`, `drain`, `retire` | Close permanently, then wait for zero pending jobs. Retry drain if its wait expires. Retire exports `evidence.json`, revokes clients and checks each resource and provider independently. Repeat an interrupted retirement under the original release. |
+
+Place provider-issued private JSON files in the protected target's `grants.ROLE.SERVICE` mapping. Each contains `registration` (the instance prefixed by `svc-`), `role`, `service`, `kind`, `endpoint` and `token`. Verify with `heming-support-mgr service-grant --file FILE`. The plugin's `probe_providers(role, config)` must confirm actual authenticated access inside each consuming role. After external revocation, record the verified operator attestation using the same command with `--attest-revoked` and redirect its output to `PATH/revocations/ROLE/SERVICE.json`. That flag records a check performed by the provider owner. External provider tokens require revocation at their issuer.
+
+The default participant socket is inside the private service root and supports a local human using the operator's Linux UID with a separate credential. To deliver a client to another local account, set `participant_dir` to a fresh absolute directory outside the service root and list the approved numeric IDs in `human_uids` before staging. Arrange search access to the parents of that path and the client file. Keep the parent directories operator-owned and protected against writes. Each named UID receives search access to the endpoint directory. Enrolling a human issues a reader ACL for just that account on its own client file. Keep the service root private. A separate local participant needs the installed client and these two paths.
+
+Only the operator receives global controls. The participant client uses a protected file and an authenticated local socket. Keep both available only to the intended UID. Look up lost replies by the original key and replay identical input only under that key. Job state stays pending during uncertain execution. A retired receipt keeps a minimum retention timestamp with the evidence. Archive or reclaim the detached store separately after that time.
+
+## Enroll a fleet
+
+Select an external task with a logical reference. In the protected fleet target set `participation` to the following fields.
+
+| Field | Source |
+| --- | --- |
+| `reference` | The frozen task's `external.reference` |
+| `state_dir` | Absolute local operator directory of the service |
+| `registration`, `plan_digest` | The service status fields `registration` and `plan` |
+| `expires`, optional `allowance` | Absolute Unix timestamp and maximum accepted mutations for this run |
+
+Keep the approved plugin, worker clients and the roster's exact operation grants. Leave service images and service-owned resources in the protected service target. Staging derives an `enrolled-v1` binding within the normal v2 container plan. Container creation sets up the pending participation. An agent cannot issue fresh submissions before verified kickoff. A lost or incompatible service blocks dependent actions.
+
+After the original `run control kickoff` completes, keep `heming-host-mgr task-service supervise --run-dir "$RUN"` running under the operator account through cutoff. Each refresh verifies the current generation, roster acknowledgements, controller and watchdog before renewing the short-lived submission window. Use `--once` for a single refresh. Interrupting refresh lets authorization expire. Hold and close suspend this participation. Continue requires the original cutoff and a renewed verification. Enrolled runs use a fixed deadline. After service replacement recheck the original agent via `container inspect` and resume supervision with the same records.
+
+Run closeout records verified worker cutoff before requesting detachment. A pending receipt has `detachment.revoked` false. A successful receipt records the original count of service jobs pending at revocation in `pending_at_revocation`. Service-owned jobs can finish after the agent exits. If detachment loses its reply, retry the original closeout. Confirm worker exit separately. Keep the service available until authorized collection and explicit service retirement.

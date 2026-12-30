@@ -255,3 +255,101 @@ def test_busy_outcome_survives_service_replacement(
         assert board.handle(auth, request) == {"status": "busy"}
         assert board.read() == {"reports": []}
     assert len(calls) == 1
+
+
+def test_human_publication_survives_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from heming.plugins import ServiceDefinition, service_declaration
+    from heming.service_state import ServiceState
+
+    monkeypatch.syspath_prepend(str(Path("plugins/heming-task-report/src").resolve()))
+    from heming_task_report.independent import ReportDriver
+    from heming_task_report.plugin import ReportTask
+
+    decl = service_declaration(
+        ReportTask(), ServiceDefinition(kind="report", spec={"mode": "competitive"})
+    )
+    handles = set()
+    for gen in (1, 2):
+        scope = {
+            "role": "report",
+            "registration": "svc-test",
+            "revision": decl.revision,
+            "generation": gen,
+        }
+        cfg = {
+            "scope": scope,
+            "operator": os.geteuid(),
+            "token": "test-control",
+            "policy": {"window_seconds": 180, "execution_seconds": 30},
+            "declaration": decl.model_dump(),
+            "resource": False,
+        }
+        (tmp_path / "deployment.json").write_text(json.dumps(cfg))
+        service = ServiceState(cfg, tmp_path, ReportDriver(tmp_path, tmp_path))
+
+        def invoke(
+            admin: bool,
+            action: str,
+            service: ServiceState = service,
+            scope: dict[str, Any] = scope,
+            **payload: Any,
+        ) -> dict[str, Any]:
+            return service.dispatch(
+                admin,
+                os.geteuid(),
+                {
+                    "version": 1,
+                    "scope": scope
+                    if admin
+                    else {**scope, "participant": "test", "consumer_generation": 1},
+                    "token": "test-control" if admin else "test-human",
+                    "action": action,
+                    "payload": payload,
+                },
+            )
+
+        invoke(
+            True,
+            "enroll",
+            grant={
+                "id": "test",
+                "subject": "human",
+                "kind": "human",
+                "uid": os.geteuid(),
+                "expires": 4000000000,
+                "grants": {
+                    "report.publish": {"human": ["review"]},
+                    "report.read": {"human": ["board"]},
+                },
+            },
+            token="test-human",
+        )
+        invoke(True, "open")
+        response = invoke(
+            False,
+            "request",
+            key="once",
+            operation="report.publish",
+            target="review",
+            input={"title": "test", "digest": "a" * 64},
+        )
+        handles.add(response["handle"])
+        if gen == 1:
+            assert service.step()
+        else:
+            assert response["result"]["digest"] == "a" * 64
+            invoke(
+                False,
+                "request",
+                key="board",
+                operation="report.read",
+                target="board",
+                input={},
+            )
+            assert service.step()
+            assert len(invoke(False, "result", key="board")["result"]["reports"]) == 1
+    assert len(handles) == 1

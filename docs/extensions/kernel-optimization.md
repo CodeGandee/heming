@@ -2,6 +2,17 @@
 
 This document specifies how an external domain repository (such as `rsi-kernel-study`) builds a Layer 3 domain extension package (`heming-task-kernel-opt`) on top of Layer 1 (`heming` core + managers) and Layer 2 (`heming-resource-gpu`) without modifying core `heming` code or leaking GPU, CUDA, SOL, KernelBot, or Online Judge (OJ) coupling into Layer 1.
 
+## Downstream adoption checklist
+
+Heming supplies the independent service lifecycle and an optional GPU provider. The [report service](../../examples/report-debate/README.md) exercises this contract on CPU. KernelBot, scoring and SOL qualification remain downstream work. The following checklist applies when adapting the RSI release.
+
+1. **Declare the competition without a roster.** Implement `declare_service(ServiceDefinition)` with the normalized competition ID, target, metric, public CPU starting implementation, immutable asset digests, operation schemas, client versions, provider kinds, job demand and exact release extensions. Keep publisher paths, credentials, runtime IDs, clocks and private cases in protected operator configuration. Replaying the declaration with no fleet must yield the same revision.
+2. **Give the judge its own deployment.** Build a dedicated service image. Stage the judge, board, qualification receipts, approved runtime, exchange, database, queues, submission budgets, job ledger, absolute deadlines, scoring data and result retention under the service registration. Give the service independent Git and database grants. Keep the public task and CPU example readable by participants. Keep the evaluator, private inputs and provider credentials outside agent mounts.
+3. **Support the first human entry.** Start with zero organizations, issue a human grant and explicitly open intake. Define a task operation for submitting an immutable revision and content digest from an approved repository or a verified artifact store. Authenticate the participant and validate the exact source, target and budget. Snapshot the candidate into service-owned storage before acceptance. Reject mutable references, arbitrary fetch URLs, path traversal, mismatched bytes and caller-selected execution profiles. Do not require a worker repository, session token, invented run or model.
+4. **Make retries safe.** Use the [participant interface](../architecture/task-containers.md#service-deployments-with-no-agent) for request, status and result. Adapt the durable `Driver.prepare` and `Driver.settle` contract in [service_state.py](../../src/heming/service_state.py). Persist a stable mapping from the accepted handle to the judge submission, attempt and host job. Preserve a single charge and the original deadlines through interrupted delivery and replacement. Return scoped diagnostics and measurements. Publish only approved board fields.
+5. **Enroll each organization separately.** In `declare_runtime`, resolve `ExternalService.resolve(self, context.task)` and assign the declared operations to members and team targets. Keep all teams of a run behind its coded facade. Select the service by reference, registration, revision and sealed plan digest. Gate submissions on current supervision and the service clock. Check the same member names and Git references in two organizations for isolation.
+6. **Exercise the complete competition.** Qualify the approved evaluator on the target hardware. Submit and reconcile a human CPU-baseline candidate before kickoff, attach a fleet, reserve an official job against competing exploratory work, interrupt the client, replace the judge, and retire the fleet with an accepted job outstanding. Confirm the job finishes once and a human can submit again. Check result visibility, clock restoration, host return evidence and independent service retirement. A report publication or a GPU queue test alone cannot qualify a scoring runtime.
+
 ## Layered Dependency Stack
 
 ```text
@@ -87,22 +98,11 @@ When installed alongside `heming` (via `scripts/release/deploy_wheels.py --plugi
 
 ### 1. `TaskPlugin` (`heming.tasks`)
 
-`KernelOptTaskPlugin` subclasses `heming.plugins.BaseTaskPlugin` with `kind = "kernel-opt"` and `policy_section = "kernel_opt"`.
-
-- **`validate_task(task_spec, *, services=None)`**: Validates `competition_id` (matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$`), target benchmark metadata, and cross-checks that a scoring service (`services.scoring`) is declared when competitive submission is enabled.
-- **`freeze_task(task_spec, *, source_root=None, files=None)`**: Pins immutable competition identifiers and SHA-256 digests of public task assets while stripping any operator-local authoring paths.
-- **`bind_task(frozen_spec, *, bindings=None)`**: Emits bound judge metadata (board name, visibility scope, submitter roster, and closed admission status) into `run-service/config.yaml` under `task_binding`.
-- **`validate_policy(policy)` & `policy_schema()`**: Validates `RunPolicy.extensions["kernel_opt"]`, owning per-participant pending submission limits, official execution timeouts, and accepted-submission budgets (keeping core `RunPolicy` completely domain-free).
+Use the [independent declaration and enrollment contracts](../architecture/plugin-spi.md) for the competition. `validate_task` and `freeze_task` own the public competition metadata. `validate_policy` checks the declared domain settings. `declare_service` owns the roster-independent operations. `declare_runtime` grants only permitted operations and local worker resources. A fleet's `task.external.reference` selects an existing instance. Its runtime never stages another judge.
 
 ### 2. `ServiceProviderPlugin` (`heming.providers`)
 
-`KernelJudgeProviderPlugin` subclasses `heming.plugins.BaseServiceProviderPlugin` with a `ServiceKindSpec`:
-
-- **`spec`**: Sets `kind = "kernel-judge"`, `service_names = ("scoring", "kernelbot")`, `allowed_schemes = frozenset({"http", "https"})`, `support_service_name = "kernelbot"`, `internal_port = 18000`, `client_port = 8000`, `configured = True`, `requires_postgres = True`, and `worker_route_names = ("kernelbot",)`.
-- **`validate_assignment` & `validate_consumer_view`**: Validates submitter class visibility, database/credential references, and derived `scoring` consumer config without reintroducing hardcoded `scoring` or `judge_database` logic into `heming.service_bindings`.
-- **`preflight`, `reconcile`, `verify`, `export`, `retire`**: Manages the dedicated evaluation test account (`heming-test`), reference branch verification, judge-database schema checks, and per-worker judge tokens inside `heming-support-mgr`.
-
-For the judge PostgreSQL database, fleets declare a standard `postgresql` provider under `service_providers` and bind a domain-named service (for example `services.judge_db`), which core's built-in `PostgresqlProviderPlugin` validates automatically.
+Use shared Git and PostgreSQL providers with service-scoped credentials and separate per-organization access. A dedicated provider plugin can provision additional external infrastructure if required. The service's `probe_providers(role, config)` must verify the actual authenticated route to each selected provider. Keep the judge lifecycle independent of the support supervisor and its run reconciler.
 
 ### 3. `FacilityPlugin` (`heming.facilities`)
 
@@ -115,14 +115,9 @@ For the judge PostgreSQL database, fleets declare a standard `postgresql` provid
 
 ### 4. `ResourceBackendPlugin` (`heming.resources`) Composition
 
-`heming-task-kernel-opt` does not reimplement GPU leasing—it relies directly on Layer 2's `heming-resource-gpu` (`ResourceBackendPlugin` with `kind = "gpu"`). To give official judge evaluations preemption priority over exploratory worker runs, the operator sets role priority overrides in the run manager config (or `heming-task-kernel-opt` configures the reserved high-priority role via `ResourceBackendPlugin.role_priorities()`):
+Follow the [allocation and return sequence](../architecture/host-resources.md#independent-ownership-and-delegated-workers). The external host authority owns physical GPU membership and scheduling. Register the service role against a pinned exchange, allocation digest, ordered physical UUIDs and reviewed execution profiles. Bind its reserved capacity to the judge. Where an organization needs GPUs for local checks, explicitly delegate an approved subset of worker-eligible units. A single scheduler arbitrates any overlap. Official work enters through the service role's scoped job interface. No participant can select a host command or change the reservation.
 
-```text
-  PluginRegistry.role_priorities(overrides={"judge": 100})
-    -> {"admin": 100, "judge": 100, "service": 80, "worker": 50, "agent": 50}
-```
-
-When a wave deadline expires, `heming-run-mgr` invokes `ResourceBackendPlugin.on_deadline(lease_id, allocation)` and any domain closeout hooks rather than executing hardcoded judge handoff logic inside core `heming.mgr.deadline`.
+A run cutoff withdraws that organization's worker requests and expires its submission window. An already accepted competition job retains its own service deadline. Retire the allocation only after worker mappings, outstanding jobs and physical cleanup have been reconciled.
 
 ### 5. `CliPlugin` (`heming.cli.*`) & `MgrRoutePlugin` (`heming.mgr.routes`)
 
@@ -141,7 +136,7 @@ When a wave deadline expires, `heming-run-mgr` invokes `ResourceBackendPlugin.on
 - **`run_qualification(context)`**: Executes host OJ container qualification and locked-clock verification.
 - **`run_canary(context)`**: Runs the 1-worker throwaway reference candidate self-check, official SOL pass, durable judge-DB acceptance check, and `EvaluationReceipt` verification inside the canary run.
 - **`run_release_gate(context)`**: Verifies pinned scoring contract SHA-256 and private-pass integrity before wave kickoff.
-- **`run_closeout(context)`**: Audits official submission receipts, clock compliance, and post-run GPU cleanup before publishing final campaign results.
+- `run_closeout(context)` verifies that organization's detachment and worker cleanup. The independent service retains its own results and outstanding work.
 
 ## Layered Container Image (`FROM heming-agent-base`)
 
@@ -154,7 +149,7 @@ Core `heming` builds a CPU-only base image (`dockers/heming-agent-base/Dockerfil
   heming-agent-gpu  (adds CUDA toolkit / Nsight profilers + heming-resource-gpu wheel)
          |
          v  FROM heming-agent-gpu
-  heming-agent-kernel-opt (adds heming-task-kernel-opt wheel + SOL/KernelBot client)
+  heming-agent-kernel-opt (adds heming-task-kernel-opt wheel + scoped client)
 ```
 
 Example downstream `Dockerfile`:

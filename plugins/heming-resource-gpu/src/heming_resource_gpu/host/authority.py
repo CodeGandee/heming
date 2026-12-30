@@ -285,6 +285,7 @@ class Authority:
             "registration": name,
             "run_id": reg.run_id,
             "fleet_id": reg.fleet_id,
+            **({"service_role": reg.service_role} if reg.service_role else {}),
             "generation": r["generation"],
             "attachment": r.get("attachment"),
             "socket_dir": str(self.socket_dir(name)),
@@ -369,6 +370,8 @@ class Authority:
             if r.get("pending") and r["pending"] != digest:
                 raise ValueError("reconcile pending allocation operation")
             if r and op in {"qualification.open", "qualification.close"}:
+                if r["registration"].get("service_role"):
+                    raise PermissionError
                 return transition(self, req, entries, key, digest)
             if (
                 r.get("active_qualification")
@@ -446,9 +449,14 @@ class Authority:
                             raise ValueError("private host mount")
                 for other in entries.values():
                     peer = parse_contract(Registration, other["registration"])
-                    if peer.network == reg.network or (peer.fleet_id, peer.run_id) == (
-                        reg.fleet_id,
-                        reg.run_id,
+                    if (
+                        peer.network == reg.network
+                        or reg.run_id is not None
+                        and (peer.fleet_id, peer.run_id)
+                        == (
+                            reg.fleet_id,
+                            reg.run_id,
+                        )
                     ):
                         raise ValueError("duplicate registration identity")
                     reg.validate_peer_mounts(peer)
@@ -458,6 +466,8 @@ class Authority:
             elif r["registration"].get("operator_probe"):
                 raise PermissionError
             elif op in ("attach", "replace", "detach"):
+                if r["registration"].get("service_role"):
+                    raise PermissionError
                 if name in self.pools and self.pools[name].inflight:
                     raise ValueError("active scoped request")
                 attached = (
@@ -569,6 +579,11 @@ class Authority:
                     member_generations=request.member_generations,
                 )
             else:
+                if any(
+                    d["owner"] == name and not d.get("released")
+                    for d in self.store.documents("delegations").values()
+                ):
+                    raise StateError(409, "outstanding_claims")
                 if r.get("attachment"):
                     raise StateError(409, "allocation_attached")
                 try:

@@ -70,6 +70,7 @@ class DockerRuntime:
             raise PermissionError
         return {
             "init": pid,
+            "devices": data["HostConfig"].get("DeviceRequests") or [],
             "init_uid": init.uid,
             "start": init.start_ticks,
             "group": group.strip(),

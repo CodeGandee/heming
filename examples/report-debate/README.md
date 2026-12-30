@@ -63,3 +63,43 @@ The following harness creates disposable internal networks and containers on a l
 ```sh
 "$UV_TOOL_DIR/heming-host-mgr/bin/python" -I tests/manual/report_docker.py --agent heming-agent-base:report-test --report heming-report:test
 ```
+
+## Start with a human
+
+Build the report wheel and image as above. This check uses only the host manager with the report extension, OpenSSL and the report image. Use an operator terminal and a separate scoped participant file on the same host. The following exercise uses the current UID for both commands and gives the participant client only publication and board read access.
+
+```sh
+umask 077
+SPACE="$(mktemp -d /tmp/heming-check-XXXXXX)"
+SERVICE="$SPACE/service"
+CLIENT="$SPACE/client.json"
+EX=examples/report-debate
+IMAGE="$(docker image inspect --format '{{.Id}}' heming-report:test)"
+sed "s/REPLACE_WITH_LOCAL_IMAGE_DIGEST/$IMAGE/;s/report-demo/report-$(date +%s)/" "$EX/service-target.yaml" > "$SPACE/target.yaml"
+sed "s/REPLACE_WITH_CLIENT_UID/$(id -u)/;s/REPLACE_WITH_ABSOLUTE_UNIX_TIME/$(($(date +%s)+3600))/" "$EX/human.yaml" > "$SPACE/human.yaml"
+heming-host-mgr task-service plan --state-dir "$SERVICE" --definition "$EX/service.yaml" --target "$SPACE/target.yaml"
+heming-host-mgr task-service stage --state-dir "$SERVICE" --definition "$EX/service.yaml" --target "$SPACE/target.yaml"
+heming-host-mgr task-service start --state-dir "$SERVICE"
+heming-host-mgr task-service status --state-dir "$SERVICE"
+heming-host-mgr task-service enroll --state-dir "$SERVICE" --grant "$SPACE/human.yaml" --client-out "$CLIENT"
+heming-host-mgr task-service open --state-dir "$SERVICE"
+heming-host-mgr participant request --client "$CLIENT" --operation report.publish --target review --key manual --input "$EX/report.json"
+heming-host-mgr participant status --client "$CLIENT" --key manual
+heming-host-mgr participant result --client "$CLIENT" --key manual
+```
+
+Wait for `done` and verify the published digest. You can retry the same request without spending another allowance. When finished, run these operator commands.
+
+```sh
+heming-host-mgr task-service close --state-dir "$SERVICE"
+heming-host-mgr task-service drain --state-dir "$SERVICE"
+heming-host-mgr task-service retire --state-dir "$SERVICE"
+```
+
+Inspect `$SERVICE/evidence.json` privately. The [operator guide](../../docs/architecture/task-containers.md#service-deployments-with-no-agent) covers recovery. The installed-wheel check in `tests/manual/service_docker.py` accepts `--report "$IMAGE" --root "$SPACE/isolated"`.
+
+## Two enrolled organizations
+
+For a fresh instance enable `policy.multiple_organizations` in the protected service target before staging. Give both debate fleets the competitive definition with `external: {reference: live}` under `task`. Use different run IDs and registrations, the same compatible agent image and each roster's own grants. Set the protected [participation fields](../../docs/architecture/task-containers.md#enroll-a-fleet) from that one running service and supervise each wave independently. A hold or retirement of A leaves B and the human active.
+
+Run `tests/manual/service_docker.py` with an additional `--agent IMAGE_ID` using the installed host tool's Python. It uses the same attached-roster and watchdog fixtures as the report Docker check. It verifies two real facades in separate Docker networks, shared and per-agent Linux identities, service replacement, completion after lost client contact, independent detachment and a final human publication. It does not send model requests.

@@ -1,0 +1,19 @@
+instance: report-demo
+approved_extensions:
+  - group: heming.tasks
+    name: report
+    version: 0.1.0
+    distribution: heming-task-report
+images:
+  report:
+    image: REPLACE_WITH_LOCAL_IMAGE_DIGEST
+    protocol: v2
+uids:
+  report: 20003
+policy:
+  window_seconds: 3600
+  execution_seconds: 60
+  drain_seconds: 60
+  freshness_seconds: 30
+  retain_seconds: 86400
+  multiple_organizations: false

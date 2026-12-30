@@ -538,3 +538,68 @@ def test_reviewed_width_and_optional_role(root: Path) -> None:
     target.resource_placements.clear()
     with pytest.raises(ResourceError):
         bind_resources(target, "test", needs)
+
+
+def test_service_only_slot(
+    root: Path, server: ResourceServer, runtime: _LocalProcesses
+) -> None:
+    plan = _plan(root, "svc-demo", "board")
+    client = _attach(runtime, plan, "d")
+    assert _claim(client, "first")["state"] == "granted"
+    assert _claim(client, "next")["state"] == "busy"
+    with pytest.raises(ResourceError):
+        replace(client, role="agent").status()
+    client.release("member", "first")
+    revoke_resource(plan, 1)
+    second = _attach(runtime, plan, "e", generation=2)
+    assert second.status()["authorized"]
+    with pytest.raises(ResourceError):
+        client.status()
+    revoke_resource(plan, 2)
+    assert retire_resource(plan)
+
+
+def test_delegated_projection(root: Path) -> None:
+    worker = "unit-a"
+    grant = {
+        "owner": "service",
+        "allocation_generation": 2,
+        "participation": "part",
+        "units": [worker],
+        "expires": time.time() + 300,
+        "worker_uids": {"a": 20002},
+    }
+    need = ResourceNeed(
+        role="agent", kind="simulated", quantity=1, sizing="placement", purpose="work"
+    )
+    target = HostTarget.model_validate(
+        {
+            "hostname": "local",
+            "host_admin_socket": str(root / "admin.sock"),
+            "host_resources": [
+                {
+                    "role": "agent",
+                    "kind": "simulated",
+                    "purpose": "work",
+                    "pool": "bound",
+                    "quantity": 1,
+                    "delegation": grant,
+                }
+            ],
+            "resource_placements": {
+                "agent": {
+                    "version": 1,
+                    "quantity": 1,
+                    "kind": "simulated",
+                    "device_ids": [worker],
+                }
+            },
+        }
+    )
+    assert (
+        bind_resources(target, "delegate", [need])["agent"]["limits"][0]["delegation"]
+        == grant
+    )
+    target.resource_placements["agent"].device_ids[0] = "other"
+    with pytest.raises(ValueError):
+        bind_resources(target, "delegate", [need])

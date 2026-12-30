@@ -317,23 +317,34 @@ def _bounded_schema(schema: dict[str, Any]) -> None:
     walk(schema)
 
 
-class OperationSpec(_Contract):
-    """One constrained operation with explicit member-to-target assignments."""
+class ServiceOperation(_Contract):
+    """Describe an action independently of enrollment grants."""
 
     name: Name
     service: Name
     action: Name
     access: Literal["direct", "mediated", "administrator"]
     target_type: Literal["team", "member", "shared"] = "team"
-    targets: dict[Name, list[Name]] = Field(default_factory=dict)
     mutating: bool
     input_schema: dict[str, Any]
     result_schema: dict[str, Any]
 
     @model_validator(mode="after")
-    def _check(self) -> Self:
+    def _schemas(self) -> Self:
         for schema in (self.input_schema, self.result_schema):
             _bounded_schema(schema)
+        if self.access == "direct" and self.mutating:
+            raise ValueError("mutations require mediated or administrator access")
+        return self
+
+
+class OperationSpec(ServiceOperation):
+    """An operation with explicit member-to-target assignments."""
+
+    targets: dict[Name, list[Name]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
         if (self.access == "administrator") != (not self.targets):
             raise ValueError("worker grants inconsistent with access mode")
         if any(
@@ -341,15 +352,142 @@ class OperationSpec(_Contract):
             for names in self.targets.values()
         ):
             raise ValueError("invalid operation targets")
-        if self.access == "direct" and self.mutating:
-            raise ValueError("mutations require mediated or administrator access")
         return self
+
+
+class ServiceDefinition(_Contract):
+    """Public service inputs suitable for offline declaration."""
+
+    kind: Name
+    spec: dict[str, Any]
+    policy: dict[str, Any] = Field(default_factory=dict)
+    providers: dict[Name, Name] = Field(default_factory=dict)
+
+
+class ServiceContract(_Contract):
+    """The portable, roster-free contract of one independently operated task."""
+
+    version: Literal[1] = 1
+    admission: Name
+    services: list[TaskServiceSpec]
+    operations: list[ServiceOperation]
+    resources: list[ResourceNeed] = Field(default_factory=list)
+    extensions: list[ExtensionRef] = Field(default_factory=list)
+    clients: dict[Name, Name] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _verify(self) -> Self:
+        roles = {s.role: s for s in self.services}
+        if self.admission not in roles or len(roles) != len(self.services):
+            raise ValueError("invalid service roles")
+        graph = {k: v.dependencies for k, v in roles.items()}
+        try:
+            if set(TopologicalSorter(graph).static_order()) != roles.keys():
+                raise ValueError("unknown dependency")
+        except CycleError:
+            raise ValueError("cyclic service dependencies") from None
+        if any(r.role not in roles for r in self.resources):
+            raise ValueError("invalid service resource")
+        if any(ref.members for ref in self.extensions):
+            raise ValueError("member selection in service declaration")
+        for keys in (
+            [op.name for op in self.operations],
+            [(op.service, op.action) for op in self.operations],
+            [(r.role, r.purpose) for r in self.resources],
+            [(e.group, e.name) for e in self.extensions],
+        ):
+            if len(keys) != len(set(keys)):
+                raise ValueError("duplicate service declaration")
+        for op in self.operations:
+            if op.service not in roles or op.action in (
+                "lookup",
+                "authorize",
+                roles[op.service].health,
+                roles[op.service].drain,
+            ):
+                raise ValueError("invalid service operation")
+        return self
+
+
+class ServiceDeclaration(_Contract):
+    """Validated specification and its deterministic service graph."""
+
+    definition: ServiceDefinition
+    contract: ServiceContract
+
+    @property
+    def revision(self) -> str:
+        """Return the revision independent of instance and fleet identity."""
+        from heming.fleet.common import canonical_revision
+
+        return canonical_revision(self.model_dump(mode="json"))
+
+
+def service_declaration(
+    plugin: TaskPlugin, definition: ServiceDefinition
+) -> ServiceDeclaration:
+    """Replay the selected plugin's optional offline service declaration."""
+    hook = getattr(plugin, "declare_service", None)
+    if hook is None or plugin.kind != definition.kind:
+        raise ValueError("unsupported independent task")
+    public = definition.model_copy(deep=True)
+    spec = plugin.validate_task(
+        public.spec, services={k: {"kind": v} for k, v in public.providers.items()}
+    )
+    policy = plugin.validate_policy(public.policy)
+    normalized = ServiceDefinition(
+        kind=public.kind, spec=spec, policy=policy, providers=public.providers
+    )
+
+    def declare() -> ServiceContract:
+        return ServiceContract.model_validate(hook(normalized.model_copy(deep=True)))
+
+    contract = declare()
+    if contract != declare():
+        raise ValueError("unstable service declaration")
+    if {
+        grant for role in contract.services for grant in role.grants
+    } != normalized.providers.keys():
+        raise ValueError("service provider mismatch")
+    return ServiceDeclaration(definition=normalized, contract=contract)
+
+
+class ServiceReference(_Contract):
+    """Logical consumer selection without a physical endpoint."""
+
+    reference: Name
+    policy: dict[str, Any] = Field(default_factory=dict)
+    providers: dict[Name, Name] = Field(default_factory=dict)
+
+
+class ExternalService(_Contract):
+    """Bind the expected contract to a portable reference."""
+
+    reference: Name
+    declaration: ServiceDeclaration
+
+    @classmethod
+    def resolve(cls, plugin: TaskPlugin, task: dict[str, Any]) -> Self:
+        """Derive a roster-independent pin from the frozen task."""
+        ref = ServiceReference.model_validate(task["external"])
+        definition = ServiceDefinition(
+            kind=plugin.kind,
+            spec=task.get("spec", {}),
+            policy=ref.policy,
+            providers=ref.providers,
+        )
+        return cls(
+            reference=ref.reference, declaration=service_declaration(plugin, definition)
+        )
 
 
 class TaskRuntimeSpec(_Contract):
     """Canonical portable declaration with resolved logical grants."""
 
     schema_version: Literal[1] = 1
+    external: ExternalService | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     services: list[TaskServiceSpec] = Field(default_factory=list)
     operations: list[OperationSpec] = Field(default_factory=list)
     resources: list[ResourceNeed] = Field(default_factory=list)
@@ -359,6 +497,14 @@ class TaskRuntimeSpec(_Contract):
     @model_validator(mode="after")
     def _check(self) -> Self:
         roles = {s.role: s for s in self.services}
+        external_ops: dict[str, ServiceOperation] = {}
+        if self.external:
+            contract = self.external.declaration.contract
+            if roles or any(r.role != "agent" for r in self.resources):
+                raise ValueError("ambiguous service ownership")
+            if any(self.clients.get(k) != v for k, v in contract.clients.items()):
+                raise ValueError("incompatible service client")
+            external_ops = {op.name: op for op in contract.operations}
         for label, keys in (
             ("role", [s.role for s in self.services]),
             ("operation", [op.name for op in self.operations]),
@@ -391,6 +537,14 @@ class TaskRuntimeSpec(_Contract):
                     )
                 ):
                     raise ValueError("invalid host demand")
+            elif self.external:
+                expected = external_ops.get(op.name)
+                if (
+                    not expected
+                    or op.access == "administrator"
+                    or expected.model_dump() != op.model_dump(exclude={"targets"})
+                ):
+                    raise ValueError("operation outside service contract")
             else:
                 service = roles.get(op.service)
                 if (
@@ -414,6 +568,13 @@ def task_runtime(plugin: TaskPlugin, context: TaskBindingContext) -> TaskRuntime
     runtime = TaskRuntimeSpec.model_validate(
         hook(context.model_copy(deep=True)) if hook else {}
     )
+    expected = (
+        ExternalService.resolve(plugin, context.task)
+        if context.task.get("external")
+        else None
+    )
+    if runtime.external != expected:
+        raise ValueError("external task selection mismatch")
     for service in runtime.services:
         if set(service.grants) - context.services.keys():
             raise ValueError(f"unknown provider grant for {service.role}")

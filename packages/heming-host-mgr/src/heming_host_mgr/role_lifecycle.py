@@ -58,6 +58,18 @@ def _credential_root(reg: c.Registration) -> Path:
 
 
 def _issue(reg: c.Registration, record: Object) -> None:
+    if reg.participation:
+        from .service_enrollment import project
+
+        project(
+            reg.participation,
+            reg.task_runtime,
+            record["registration"],
+            reg.service_uid,
+            record["roles"]["agent"]["generation"],
+            Path(reg.mounts[TASK_PATH][0]),
+        )
+        return
     if not reg.task_runtime.services:
         return
     scope = {key: value["generation"] for key, value in record["roles"].items()}
@@ -92,7 +104,7 @@ def _issue(reg: c.Registration, record: Object) -> None:
 
 def _credentials(reg: c.Registration) -> dict[str, str]:
     result: dict[str, str] = {}
-    if not reg.task_runtime.services:
+    if not (reg.task_runtime.services or reg.participation):
         return result
     root = _credential_root(reg)
     for role, plan in reg.roles.items():
@@ -146,6 +158,19 @@ if sys.argv[2]:
             str(service.public_port or ""),
             service.public_probe,
         )
+
+
+def _role_owners(registration: str, role: str) -> list[str]:
+    return c.docker(
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        "label=heming.registration=" + registration,
+        "--filter",
+        "label=heming.role=" + role,
+    ).split()
 
 
 def _candidates(intent: str) -> list[str]:
@@ -218,6 +243,13 @@ class _Operation:
                     == plan.parent / "tasks" / "state" / role,
                     "foreign task paths",
                 )
+        if self.reg.participation:
+            require(
+                self.reg.participation["run"] == self.name
+                and Path(self.reg.mounts[TASK_PATH][0])
+                == plan.parent / "tasks/access/agent",
+                "foreign participation",
+            )
         self.order = startup_order(self.reg.roles)
         network = RunNetwork(c.docker, spec)
         pinned = network.peers[0].container_id if len(network.peers) == 1 else None
@@ -305,16 +337,7 @@ class _Operation:
         self.network.verify()
 
     def _owners(self, role: str) -> list[str]:
-        return c.docker(
-            "ps",
-            "--all",
-            "--quiet",
-            "--no-trunc",
-            "--filter",
-            "label=heming.registration=" + self.name,
-            "--filter",
-            "label=heming.role=" + role,
-        ).split()
+        return _role_owners(self.name, role)
 
     def _replace(self, role: str, generation: int) -> None:
         old = self.roles[role]
@@ -608,6 +631,55 @@ class _Operation:
                         "busy": client["busy"],
                     }
                     state["authorized"] &= health["authorized"] is True
+                if (
+                    role == "agent"
+                    and self.reg.participation
+                    and not drain
+                    and not self.record.get("drained")
+                ):
+                    data = self.reg.participation
+                    folder = Path(plan.mounts[TASK_PATH][0])
+                    current = c.read_object((folder / "participant.json").read_bytes())[
+                        "scope"
+                    ]
+                    operator = _private(
+                        checked_path(data["state_dir"]) / "operator.json"
+                    )
+                    if current["generation"] != operator["scope"]["generation"]:
+                        _issue(self.reg, self.record)
+                        self.record["credentials"] = _credentials(self.reg)
+                        self.save()
+                    probe = c.read_object(
+                        c.docker(
+                            "exec",
+                            "--user",
+                            str(plan.uid),
+                            state["container_id"],
+                            _PYTHON,
+                            "-I",
+                            "-m",
+                            "heming.task_client",
+                            "probe",
+                            TASK_PATH + "/participant.json",
+                        )
+                    )
+                    require(probe.get("authorized") is True, "unavailable enrollment")
+                    for uid in worker_uids(
+                        {
+                            "worker_accounts": self.reg.worker_accounts,
+                            "worker_uid": self.reg.worker_uid,
+                        }
+                    ):
+                        c.docker(
+                            "exec",
+                            "--user",
+                            str(uid),
+                            state["container_id"],
+                            _PYTHON,
+                            "-I",
+                            "-c",
+                            "import os,sys;sys.exit(int(os.access('/etc/heming/tasks/participant.json',os.R_OK) or os.access('/run/heming/participant/p.sock',os.W_OK)))",
+                        )
                 if role != "agent":
                     state["authorized"] = False
                     if (
@@ -665,6 +737,15 @@ class _Operation:
                 ),
                 "task drain incomplete",
             )
+            if self.reg.participation:
+                from .service_enrollment import detach
+
+                self.record["detachment"] = {
+                    "id": self.reg.participation["id"],
+                    "revoked": False,
+                }
+                self.save()
+                self.record["detachment"] = detach(self.reg.participation)
             self.record["drained"] = True
             self.record["admission"] = "closed"
         self.save()

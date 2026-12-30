@@ -107,6 +107,17 @@ class ResourcePlacement(_Strict):
     device_ids: list[Identifier] = Field(default_factory=list)
 
 
+class ServiceSelection(_Strict):
+    """Protected enrollment approval for a run with an external service."""
+
+    reference: Identifier
+    state_dir: str
+    registration: Identifier
+    plan_digest: Sha256
+    expires: float = Field(gt=0, allow_inf_nan=False)
+    allowance: PositiveInt | None = None
+
+
 class HostTarget(_Strict):
     """Protected physical placement and references selected by the external operator.
 
@@ -124,6 +135,9 @@ class HostTarget(_Strict):
 
     hostname: str
     worker_image: Image | None = None
+    participation: ServiceSelection | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     approved_extensions: list[ExtensionRef] = Field(default_factory=list)
     task_images: dict[str, TaskImage] = Field(default_factory=dict)
     worker_clients: dict[str, str] = Field(default_factory=dict)

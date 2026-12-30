@@ -164,6 +164,15 @@ def prepare(
     )
     require(runtime["plan_version"] == "v2", "unsupported role plan")
     raw["host_binding"].update(
+        **(
+            {
+                "service_client": "/etc/heming/tasks/participant.json",
+                "service_registration": runtime["participation"]["registration"],
+                "service_participation": runtime["participation"]["id"],
+            }
+            if runtime.get("participation")
+            else {}
+        ),
         task_runtime=runtime["task_runtime"],
         task_revision=runtime["task_revision"],
         task_clients={
@@ -396,6 +405,11 @@ def prepare(
     accounts = dep.record.get("worker_accounts", {"mode": "shared", "members": {}})
     reg: Object = {
         "version": "v2",
+        **(
+            {"participation": runtime["participation"]}
+            if runtime.get("participation")
+            else {}
+        ),
         "task_runtime": runtime["task_runtime"],
         "task_revision": runtime["task_revision"],
         "worker_accounts": accounts,

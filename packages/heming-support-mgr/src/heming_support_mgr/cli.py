@@ -90,6 +90,20 @@ def _selected() -> Paths:
     return Paths.selected(registration, cli=True)
 
 
+@main.command("service-grant")
+@click.option("--file", type=click.Path(exists=True, dir_okay=False), required=True)
+@click.option("--attest-revoked", is_flag=True)
+def service_grant_receipt(file: str, attest_revoked: bool) -> None:
+    """Verify a private service export or attest external revocation after checking it."""
+    from pathlib import Path
+
+    from heming.providers.task_grants import ServiceGrant, service_receipt
+
+    path = Path(file)
+    grant = ServiceGrant.model_validate_json(path.read_bytes())
+    click.echo(json.dumps(service_receipt(path, grant, revoked=attest_revoked)))
+
+
 @main.command()
 def serve() -> None:
     """Start installation-wide private supervision from the verified deployment."""
